@@ -162,6 +162,7 @@ func main() {
 		}
 	} else if target == "linux" {
 		b.Section(".plt", 0x6)
+		b.Section(".gnu.hash", 0x2) // SHT_GNU_HASH 节（动态符号按名解析必需）
 		b.Section(".dynsym", 0x2)
 		b.Section(".dynstr", 0x2)
 		b.Section(".rela.plt", 0x2)

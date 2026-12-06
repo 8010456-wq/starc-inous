@@ -34,7 +34,7 @@ func uleb(b *Buf, v uint64) {
 
 func writeELF(b *Builder, path string) {
 	// 期望段顺序（= LOAD 覆盖顺序）
-	order := []string{".text", ".plt", ".rodata", ".dynsym", ".dynstr", ".rela.plt", ".data", ".got.plt", ".dynamic"}
+	order := []string{".text", ".plt", ".rodata", ".gnu.hash", ".dynsym", ".dynstr", ".rela.plt", ".data", ".got.plt", ".dynamic"}
 	secs := make([]*Section, 0, len(order))
 	for _, nm := range order {
 		for _, s := range b.Secs {
@@ -45,6 +45,7 @@ func writeELF(b *Builder, path string) {
 	}
 	b.Secs = secs
 	pltSec := b.secIndex(".plt")
+	gnuHashSec := b.secIndex(".gnu.hash")
 	symSec := b.secIndex(".dynsym")
 	strSec := b.secIndex(".dynstr")
 	relSec := b.secIndex(".rela.plt")
@@ -84,6 +85,46 @@ func writeELF(b *Builder, path string) {
 		fnNameOff[fn] = strOff(fn)
 	}
 	strsz := dstr.Len()
+
+	// .gnu.hash：ld.so 按名字解析 write/malloc/... 必需
+	// 格式: nbuckets u32 | symoffset u32 | bloom_size u32 | bloom_shift u32
+	//       bloom[bloom_size] u64 | buckets[nbuckets] u32 | chain[N-symoffset] u32
+	{
+		const nbuckets, symoffset, bloomSize, bloomShift uint32 = 1, 1, 1, 6
+		var bloom uint64
+		var chains []uint32
+		if len(impSyms) > 0 {
+			chains = make([]uint32, len(impSyms))
+		}
+		for i, sym := range impSyms {
+			_, nm := splitSym(sym)
+			var h uint32 = 5381
+			for j := 0; j < len(nm); j++ {
+				h = h*33 + uint32(nm[j])
+			}
+			bloom |= uint64(1) << (uint(h) % 64)
+			bloom |= uint64(1) << ((uint(h) >> bloomShift) % 64)
+			chains[i] = h &^ 1 // 末位=0（非链尾）
+		}
+		if len(chains) > 0 {
+			chains[len(chains)-1] |= 1 // 链尾
+		}
+		gh := &b.Secs[gnuHashSec].Body
+		gh.P = nil
+		gh.U32(nbuckets)
+		gh.U32(symoffset)
+		gh.U32(bloomSize)
+		gh.U32(bloomShift)
+		gh.U64(bloom)
+		if len(impSyms) > 0 {
+			gh.U32(symoffset) // 唯一桶：第 1 个动态符号
+		} else {
+			gh.U32(0)
+		}
+		for _, c := range chains {
+			gh.U32(c)
+		}
+	}
 
 	// .dynsym（[0]=null）
 	dsym := &b.Secs[symSec].Body
@@ -127,9 +168,9 @@ func writeELF(b *Builder, path string) {
 		ddyn.U64(1) // DT_NEEDED
 		ddyn.U64(0) // val 回填
 	}
-	// 12 个 tag/val 对：PLTGOT/PLTRELSZ/PLTREL/JMPREL/RELA/RELASZ/RELAENT/
-	// SYMTAB/SYMENT/STRTAB/STRSZ/NULL
-	for i := 0; i < 12; i++ {
+	// 13 个 tag/val 对：GNU_HASH/PLTGOT/PLTRELSZ/PLTREL/JMPREL/RELA/RELASZ/
+	// RELAENT/SYMTAB/SYMENT/STRTAB/STRSZ/NULL
+	for i := 0; i < 13; i++ {
 		ddyn.U64(0)
 		ddyn.U64(0)
 	}
@@ -164,7 +205,9 @@ func writeELF(b *Builder, path string) {
 	}
 	gotV := b.Secs[gotSec].VAddr
 	for i := range impSyms {
-		b.Secs[relSec].Body.PatchU32(uint32(8*i), gotV+gotEntryOff[i])
+		// Elf64_Rela 每条 24 字节：r_offset(8) + r_info(8) + r_addend(8)
+		// 之前步长写成 8，覆盖了后续记录的 r_info / r_addend
+		b.Secs[relSec].Body.PatchU64(uint32(24*i), uint64(gotV+gotEntryOff[i]))
 	}
 
 	// .plt：plt0 + 桩
@@ -257,6 +300,7 @@ func writeELF(b *Builder, path string) {
 		g := func() uint32 { r := slot; slot++; return uint32(r) }
 		relaV := uint64(b.Secs[relSec].VAddr)
 		relaSz := uint64(len(impSyms)) * 24
+		patchDyn(int(g()), 0x6ffffef5, uint64(b.Secs[gnuHashSec].VAddr)) // DT_GNU_HASH
 		patchDyn(int(g()), 3, uint64(gotV)) // DT_PLTGOT
 		patchDyn(int(g()), 2, relaSz)       // DT_PLTRELSZ
 		patchDyn(int(g()), 20, 7)           // DT_PLTREL = DT_RELA
@@ -274,7 +318,7 @@ func writeELF(b *Builder, path string) {
 	// 程序头：PT_INTERP + 3 个 LOAD + PT_DYNAMIC
 	segOf := map[string]int{
 		".text": 0, ".plt": 0,
-		".rodata": 1, ".dynsym": 1, ".dynstr": 1, ".rela.plt": 1,
+		".rodata": 1, ".gnu.hash": 1, ".dynsym": 1, ".dynstr": 1, ".rela.plt": 1,
 		".data": 2, ".got.plt": 2, ".dynamic": 2,
 	}
 	segFlags := []uint32{5, 4, 6} // R-X, R--, RW-
@@ -394,13 +438,14 @@ func writeELF(b *Builder, path string) {
 	}
 
 	elfShFlags := map[string]uint32{
-		".text": 0x6, ".plt": 0x6, ".rodata": 0x2,
+		".text": 0x6, ".plt": 0x6, ".rodata": 0x2, ".gnu.hash": 0x2,
 		".dynsym": 0x2, ".dynstr": 0x2, ".rela.plt": 0x2,
 		".data": 0x3, ".got.plt": 0x3, ".dynamic": 0x3,
 	}
 	// SHT_PROGBITS=1 / DYNSYM=11 / STRTAB=3 / RELA=4 / DYNAMIC=6
 	elfShType := map[string]uint32{
 		".text": 1, ".plt": 1, ".rodata": 1, ".data": 1, ".got.plt": 1,
+		".gnu.hash": 0x6ffffff6, // SHT_GNU_HASH
 		".dynsym": 11, ".dynstr": 3, ".rela.plt": 4, ".dynamic": 6,
 	}
 	for i, s := range b.Secs {
