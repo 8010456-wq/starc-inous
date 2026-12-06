@@ -314,7 +314,9 @@ func main() {
 
 	// 发射运行时与函数
 	emitRuntime(C)
-	for i := range C.funcs {
+	// 发射函数：用下标循环——编译入口代码时可能现造"桩函数"追加进表，
+	// 必须连它们一起发射（否则桩的标签未 bind，finish() 报未定义标签）
+	for i := 0; i < len(C.funcs); i++ {
 		emitFunction(C, &C.funcs[i])
 	}
 
