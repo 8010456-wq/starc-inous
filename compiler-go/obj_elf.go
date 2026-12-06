@@ -11,6 +11,10 @@ import (
 
 const elfBase = 0x400000
 
+// 动态链接器路径（PT_INTERP）：没有它，内核会直接从第一条指令开始跑，
+// 而第一条指令就要经 PLT 调外部函数 → 必崩。
+const elfInterp = "/lib64/ld-linux-x86-64.so.2\x00"
+
 // 段文件偏移表（写出期使用）
 var elfFileOff = map[string]uint32{}
 
@@ -123,7 +127,10 @@ func writeELF(b *Builder, path string) {
 		ddyn.U64(1) // DT_NEEDED
 		ddyn.U64(0) // val 回填
 	}
-	for i := 0; i < 9*2; i++ { // PLTGOT/PLTRELSZ/PLTREL/JMPREL/SYMTAB/SYMENT/STRTAB/STRSZ/NULL
+	// 12 个 tag/val 对：PLTGOT/PLTRELSZ/PLTREL/JMPREL/RELA/RELASZ/RELAENT/
+	// SYMTAB/SYMENT/STRTAB/STRSZ/NULL
+	for i := 0; i < 12; i++ {
+		ddyn.U64(0)
 		ddyn.U64(0)
 	}
 
@@ -169,7 +176,7 @@ func writeELF(b *Builder, path string) {
 	plt.U8(0xFF); plt.U8(0x25); plt.U32(0)
 	plt0Disp1 := uint32(2)
 	plt0Disp2 := uint32(8)
-	plt0End := plt.Len() // 16
+	_ = plt.Len() // plt0 固定 16 字节
 	pltOff := make([]uint32, len(impSyms))
 	pltGotDispPos := make([]uint32, len(impSyms))
 	pltJmpPos := make([]uint32, len(impSyms))
@@ -195,7 +202,13 @@ func writeELF(b *Builder, path string) {
 	plt.PatchU32(plt0Disp2, (gotV+16)-(pltV+plt0Disp2+4))
 	for i := range impSyms {
 		plt.PatchU32(pltGotDispPos[i], (gotV+gotEntryOff[i])-(pltV+pltGotDispPos[i]+4))
-		plt.PatchU32(pltJmpPos[i], plt0End-(pltV+pltJmpPos[i]+4))
+		// 两边都是 .plt 段内偏移，不能把段内偏移和虚拟地址相减；
+		// 目标是 PT0 起点（偏移 0），不是第一桩的起点 plt0End
+		plt.PatchU32(pltJmpPos[i], uint32(-int32(pltJmpPos[i]+4)))
+	}
+	// GOT.PLT 懒绑定初值：指向对应桩的 `push imm8` 指令（桩起点 +6）
+	for i := range impSyms {
+		got.PatchU64(gotEntryOff[i], uint64(pltV)+uint64(pltOff[i])+6)
 	}
 
 	// call rel32 → PLT 桩
@@ -227,30 +240,38 @@ func writeELF(b *Builder, path string) {
 		from.Body.PatchU32(f.FromOff, uint32(int32(target-here)))
 	}
 
-	// .dynamic 回填
+	// .dynamic 回填：Elf64_Dyn = { d_tag:u64, d_val:u64 }，每项 16 字节。
+	// tag 在 o，val 在 o+8 —— 之前错把 val 写进 o / o+4，整张表全错位。
 	{
-		patchDyn := func(slot int, val uint64) {
+		patchDyn := func(slot int, tag uint64, val uint64) {
 			o := uint32(slot) * 16
-			ddyn.PatchU64(o, uint64(val))
+			ddyn.PatchU64(o, tag)
+			ddyn.PatchU64(o+8, val)
 		}
 		for d := range b.Dlls {
 			o := uint32(d) * 16
-			ddyn.PatchU64(o+4, uint64(libOff[b.Dlls[d].Dll]))
+			ddyn.PatchU64(o, 1) // DT_NEEDED
+			ddyn.PatchU64(o+8, uint64(libOff[b.Dlls[d].Dll]))
 		}
 		slot := len(b.Dlls)
 		g := func() uint32 { r := slot; slot++; return uint32(r) }
-		patchDyn(int(g()), uint64(gotV))
-		patchDyn(int(g()), uint64(len(impSyms))*24) // DT_PLTRELSZ
-		patchDyn(int(g()), 7)                       // DT_PLTREL = RELA
-		patchDyn(int(g()), uint64(b.Secs[relSec].VAddr))
-		patchDyn(int(g()), uint64(b.Secs[symSec].VAddr))
-		patchDyn(int(g()), 24) // DT_SYMENT
-		patchDyn(int(g()), uint64(b.Secs[strSec].VAddr))
-		patchDyn(int(g()), uint64(strsz))
-		patchDyn(int(g()), 0) // DT_NULL
+		relaV := uint64(b.Secs[relSec].VAddr)
+		relaSz := uint64(len(impSyms)) * 24
+		patchDyn(int(g()), 3, uint64(gotV)) // DT_PLTGOT
+		patchDyn(int(g()), 2, relaSz)       // DT_PLTRELSZ
+		patchDyn(int(g()), 20, 7)           // DT_PLTREL = DT_RELA
+		patchDyn(int(g()), 23, relaV)       // DT_JMPREL
+		patchDyn(int(g()), 7, relaV)        // DT_RELA
+		patchDyn(int(g()), 8, relaSz)       // DT_RELASZ
+		patchDyn(int(g()), 9, 24)           // DT_RELAENT
+		patchDyn(int(g()), 6, uint64(b.Secs[symSec].VAddr)) // DT_SYMTAB
+		patchDyn(int(g()), 11, 24)          // DT_SYMENT
+		patchDyn(int(g()), 5, uint64(b.Secs[strSec].VAddr)) // DT_STRTAB
+		patchDyn(int(g()), 10, uint64(strsz)) // DT_STRSZ
+		patchDyn(int(g()), 0, 0)            // DT_NULL
 	}
 
-	// 程序头：3 个 LOAD + PT_DYNAMIC
+	// 程序头：PT_INTERP + 3 个 LOAD + PT_DYNAMIC
 	segOf := map[string]int{
 		".text": 0, ".plt": 0,
 		".rodata": 1, ".dynsym": 1, ".dynstr": 1, ".rela.plt": 1,
@@ -262,16 +283,29 @@ func writeELF(b *Builder, path string) {
 		fl                  uint32
 		off, vaddr, fsz, msz, align uint64
 	}
-	phs := make([]PH, 4)
+	const (
+		phInterp = 0
+		phLoad0  = 1 // LOAD #0 / #1 / #2 → 索引 1..3
+		phDyn    = 4
+	)
+	phs := make([]PH, 5)
 	for i := 0; i < 3; i++ {
-		phs[i] = PH{typ: 1, fl: segFlags[i], align: 0x1000}
+		phs[phLoad0+i] = PH{typ: 1, fl: segFlags[i], align: 0x1000}
 	}
-	phs[3] = PH{typ: 2, align: 8}
+	phs[phDyn] = PH{typ: 2, align: 8}
+	// PT_INTERP：路径字符串紧跟在程序头表之后
+	interpOff := uint64(64 + len(phs)*56)
+	interpLen := uint64(len(elfInterp))
+	phs[phInterp] = PH{
+		typ: 3, fl: 4, // PT_INTERP, PF_R
+		off: interpOff, vaddr: uint64(elfBase) + interpOff,
+		fsz: interpLen, msz: interpLen, align: 1,
+	}
 	for _, s := range b.Secs {
 		seg := segOf[s.Name]
 		fo := uint64(elfFileOff[s.Name])
 		end := fo + uint64(s.Body.Len())
-		p := &phs[seg]
+		p := &phs[phLoad0+seg]
 		if p.msz == 0 {
 			p.off, p.vaddr = fo, uint64(elfBase)+fo
 		}
@@ -280,12 +314,12 @@ func writeELF(b *Builder, path string) {
 		}
 	}
 	for i := 0; i < 3; i++ {
-		phs[i].fsz = phs[i].msz
+		phs[phLoad0+i].fsz = phs[phLoad0+i].msz
 	}
-	phs[3].off = uint64(elfFileOff[".dynamic"])
-	phs[3].vaddr = uint64(elfBase) + phs[3].off
-	phs[3].fsz = uint64(ddyn.Len())
-	phs[3].msz = phs[3].fsz
+	phs[phDyn].off = uint64(elfFileOff[".dynamic"])
+	phs[phDyn].vaddr = uint64(elfBase) + phs[phDyn].off
+	phs[phDyn].fsz = uint64(ddyn.Len())
+	phs[phDyn].msz = phs[phDyn].fsz
 
 	// shstrtab
 	shstr := &Buf{}
@@ -306,6 +340,11 @@ func writeELF(b *Builder, path string) {
 	var out Buf
 	out.Zeros(64)
 	out.Zeros(phnum * 56)
+	// 动态链接器路径紧跟程序头表——PT_INTERP 指向这里
+	if uint32(len(out.P)) != uint32(interpOff) {
+		fail(nil, "ELF: PT_INTERP 偏移不一致")
+	}
+	out.Str(elfInterp)
 	for _, s := range b.Secs {
 		fo := elfFileOff[s.Name]
 		for uint32(len(out.P)) < fo {
@@ -316,10 +355,11 @@ func writeELF(b *Builder, path string) {
 	for uint32(len(out.P)) < totalSize {
 		out.U8(0)
 	}
-	shstrFileOff := uint32(len(out.P))
 	shoff := uint64(len(out.P))
-	nsh := len(b.Secs) + 1
-	out.Zeros(nsh * 64)
+	nsh := len(b.Secs) + 1         // 0 号空节 + 真实节
+	shnum := nsh + 1               // 再加 .shstrtab 自身的节头
+	out.Zeros(shnum * 64)
+	shstrFileOff := uint32(len(out.P))
 	out.Bytes(shstr.P)
 
 	// ELF header
@@ -327,7 +367,7 @@ func writeELF(b *Builder, path string) {
 	out.P[4] = 2  // 64-bit
 	out.P[5] = 1  // LE
 	out.P[6] = 1  // EV_CURRENT
-	out.P[7] = 2  // ET_EXEC
+	out.P[7] = 3  // EI_OSABI = ELFOSABI_LINUX（e_type 在 out.P[16]，那里已是 ET_EXEC=2）
 	binary.LittleEndian.PutUint16(out.P[16:], 2)
 	binary.LittleEndian.PutUint16(out.P[18:], 0x3E)
 	binary.LittleEndian.PutUint32(out.P[20:], 1)
@@ -338,8 +378,8 @@ func writeELF(b *Builder, path string) {
 	binary.LittleEndian.PutUint32(out.P[54:], 56)
 	binary.LittleEndian.PutUint32(out.P[56:], uint32(phnum))
 	binary.LittleEndian.PutUint32(out.P[58:], 64)
-	binary.LittleEndian.PutUint32(out.P[60:], uint32(nsh))
-	binary.LittleEndian.PutUint32(out.P[62:], uint32(nsh))
+	binary.LittleEndian.PutUint32(out.P[60:], uint32(shnum)) // e_shnum = 节头总数
+	binary.LittleEndian.PutUint32(out.P[62:], uint32(nsh))   // e_shstrndx = .shstrtab 的节头下标（0..shnum-1）
 
 	for i, p := range phs {
 		o := 64 + i*56
@@ -358,23 +398,40 @@ func writeELF(b *Builder, path string) {
 		".dynsym": 0x2, ".dynstr": 0x2, ".rela.plt": 0x2,
 		".data": 0x3, ".got.plt": 0x3, ".dynamic": 0x3,
 	}
+	// SHT_PROGBITS=1 / DYNSYM=11 / STRTAB=3 / RELA=4 / DYNAMIC=6
+	elfShType := map[string]uint32{
+		".text": 1, ".plt": 1, ".rodata": 1, ".data": 1, ".got.plt": 1,
+		".dynsym": 11, ".dynstr": 3, ".rela.plt": 4, ".dynamic": 6,
+	}
 	for i, s := range b.Secs {
 		o := int(shoff) + (i+1)*64
-		binary.LittleEndian.PutUint32(out.P[o+4:], 1) // sh_type = PROGBITS
+		binary.LittleEndian.PutUint32(out.P[o+4:], elfShType[s.Name]) // sh_type
 		binary.LittleEndian.PutUint32(out.P[o+8:], elfShFlags[s.Name]) // sh_flags
 		binary.LittleEndian.PutUint64(out.P[o+16:], uint64(s.VAddr))
 		binary.LittleEndian.PutUint32(out.P[o+24:], elfFileOff[s.Name])
 		binary.LittleEndian.PutUint32(out.P[o+32:], s.Body.Len())
-		binary.LittleEndian.PutUint32(out.P[o+40:], 0) // link
-		binary.LittleEndian.PutUint32(out.P[o+44:], 0) // info
-		binary.LittleEndian.PutUint32(out.P[o+48:], 1) // sh_addralign
-		binary.LittleEndian.PutUint32(out.P[o+56:], shName[s.Name])
+		var link, info, align, entsize uint32
+		switch s.Name {
+		case ".dynsym":
+			link, align, entsize = uint32(strSec+1), 8, 24 // 关联 .dynstr
+		case ".rela.plt":
+			link, info, align, entsize = uint32(symSec+1), uint32(pltSec+1), 8, 24
+		default:
+			align = 1
+		}
+		binary.LittleEndian.PutUint32(out.P[o+0:], shName[s.Name]) // sh_name
+		binary.LittleEndian.PutUint32(out.P[o+40:], link)          // sh_link
+		binary.LittleEndian.PutUint32(out.P[o+44:], info)          // sh_info
+		binary.LittleEndian.PutUint32(out.P[o+48:], align)         // sh_addralign
+		binary.LittleEndian.PutUint32(out.P[o+56:], entsize)       // sh_entsize
 	}
 	{
-		o := int(shoff) + nsh*64
+		o := int(shoff) + nsh*64 // .shstrtab 自己的节头
+		binary.LittleEndian.PutUint32(out.P[o+0:], shstrName)
+		binary.LittleEndian.PutUint32(out.P[o+4:], 3) // SHT_STRTAB
 		binary.LittleEndian.PutUint32(out.P[o+24:], shstrFileOff)
 		binary.LittleEndian.PutUint32(out.P[o+32:], uint32(len(shstr.P)))
-		binary.LittleEndian.PutUint32(out.P[o+56:], shstrName)
+		binary.LittleEndian.PutUint32(out.P[o+48:], 1)
 	}
 
 	if err := os.WriteFile(path, out.P, 0o755); err != nil {
