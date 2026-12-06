@@ -1,0 +1,291 @@
+// ============================================================================
+//  Celestial Drift Vector :: cdv_core.staro
+//  纯逻辑能力层（零外部调用）。字符串布局: [8B 长度头][数据][NUL]
+//  复用 inous/starshell/inuos/core.staro 与 inous/iox/lib/util.staro 的
+//  字符串/整数实现思路，按本项目需要补齐截断查找、原始字段提取、SGF 转义。
+// ============================================================================
+
+Funktion cdv_len(s)
+    a = raw_byteat(s, 0)
+    b = raw_byteat(s, 1)
+    c = raw_byteat(s, 2)
+    d = raw_byteat(s, 3)
+    gebe_zurueck a + b * 256 + c * 65536 + d * 16777216
+Ende
+
+Funktion cdv_at(s, i)
+    gebe_zurueck raw_byteat(s, 8 + i)
+Ende
+
+Funktion cdv_mk(n)
+    b = alloc(8 + n + 1)
+    raw_setbyte(b, 0, n % 256)
+    raw_setbyte(b, 1, (n / 256) % 256)
+    raw_setbyte(b, 2, (n / 65536) % 256)
+    raw_setbyte(b, 3, (n / 16777216) % 256)
+    raw_setbyte(b, 4, 0)
+    raw_setbyte(b, 5, 0)
+    raw_setbyte(b, 6, 0)
+    raw_setbyte(b, 7, 0)
+    raw_setbyte(b, 8 + n, 0)
+    gebe_zurueck b
+Ende
+
+Funktion cdv_ch(code)
+    r = cdv_mk(1)
+    raw_setbyte(r, 8, code)
+    gebe_zurueck r
+Ende
+
+Funktion cdv_cat(a, b)
+    n1 = cdv_len(a)
+    n2 = cdv_len(b)
+    r = cdv_mk(n1 + n2)
+    i = 0
+    Solange i < n1
+        raw_setbyte(r, 8 + i, cdv_at(a, i))
+        i = i + 1
+    Ende
+    j = 0
+    Solange j < n2
+        raw_setbyte(r, 8 + n1 + j, cdv_at(b, j))
+        j = j + 1
+    Ende
+    gebe_zurueck r
+Ende
+
+Funktion cdv_cat3(a, b, c)
+    gebe_zurueck cdv_cat(cdv_cat(a, b), c)
+Ende
+
+Funktion cdv_sub(s, st, n)
+    r = cdv_mk(n)
+    i = 0
+    Solange i < n
+        raw_setbyte(r, 8 + i, cdv_at(s, st + i))
+        i = i + 1
+    Ende
+    gebe_zurueck r
+Ende
+
+// 从 from 起找子串 pat，返回下标；未找到返回 -1
+Funktion cdv_find(s, pat, from)
+    n = cdv_len(s)
+    m = cdv_len(pat)
+    i = from
+    Solange i + m <= n
+        j = 0
+        Solange j < m
+            Wenn cdv_at(s, i + j) != cdv_at(pat, j) dann
+                j = m + 2
+            Ende
+            j = j + 1
+        Ende
+        Wenn j == m dann
+            gebe_zurueck i
+        Ende
+        i = i + 1
+    Ende
+    gebe_zurueck 0 - 1
+Ende
+
+// 整数 -> StarC 字符串（含 0 与负数）
+Funktion cdv_itoa(num)
+    Wenn num == 0 dann
+        r = cdv_mk(1)
+        raw_setbyte(r, 8, 48)
+        gebe_zurueck r
+    Ende
+    neg = 0
+    Wenn num < 0 dann
+        neg = 1
+        num = 0 - num
+    Ende
+    digits = alloc(32)
+    di = 0
+    Solange num > 0
+        raw_setbyte(digits, di, num % 10)
+        di = di + 1
+        num = num / 10
+    Ende
+    total = di + neg
+    r = cdv_mk(total)
+    p = 0
+    Wenn neg == 1 dann
+        raw_setbyte(r, 8, 45)
+        p = 1
+    Ende
+    i = di - 1
+    Solange i >= 0
+        raw_setbyte(r, 8 + p, raw_byteat(digits, i) + 48)
+        p = p + 1
+        i = i - 1
+    Ende
+    gebe_zurueck r
+Ende
+
+// 从 pos 起解析整数（遇非数字停止），用于 rank / width / game_id / 坐标
+Funktion cdv_int_at(s, pos)
+    n = cdv_len(s)
+    neg = 0
+    Wenn pos < n dann
+        Wenn cdv_at(s, pos) == 45 dann
+            neg = 1
+            pos = pos + 1
+        Ende
+    Ende
+    v = 0
+    Solange pos < n
+        c = cdv_at(s, pos)
+        Wenn c < 48 dann
+            pos = n
+        Ende
+        Wenn c > 57 dann
+            pos = n
+        Ende
+        Wenn c >= 48 dann
+            Wenn c <= 57 dann
+                v = v * 10 + c - 48
+                pos = pos + 1
+            Ende
+        Ende
+    Ende
+    Wenn neg == 1 dann
+        v = 0 - v
+    Ende
+    gebe_zurueck v
+Ende
+
+// 数字串结束位置
+Funktion cdv_num_end(s, pos)
+    n = cdv_len(s)
+    Wenn cdv_at(s, pos) == 45 dann
+        pos = pos + 1
+    Ende
+    Solange pos < n
+        c = cdv_at(s, pos)
+        Wenn c < 48 dann
+            gebe_zurueck pos
+        Ende
+        Wenn c > 57 dann
+            gebe_zurueck pos
+        Ende
+        pos = pos + 1
+    Ende
+    gebe_zurueck pos
+Ende
+
+// 找 "key": 形式字段，返回值起始下标
+Funktion cdv_field(s, key, from)
+    p = cdv_find(s, key, from)
+    Wenn p < 0 dann
+        gebe_zurueck 0 - 1
+    Ende
+    gebe_zurueck p + cdv_len(key)
+Ende
+
+Funktion cdv_field_int(s, key, from)
+    p = cdv_field(s, key, from)
+    Wenn p < 0 dann
+        gebe_zurueck 0 - 99999
+    Ende
+    gebe_zurueck cdv_int_at(s, p)
+Ende
+
+// 提取字段原始文本（自动去掉首尾引号，遇 , } ] 停止）
+Funktion cdv_field_raw(s, key, from)
+    p = cdv_field(s, key, from)
+    Wenn p < 0 dann
+        gebe_zurueck ""
+    Ende
+    Wenn cdv_at(s, p) == 34 dann
+        p = p + 1
+    Ende
+    n = cdv_len(s)
+    e = p
+    Solange e < n
+        c = cdv_at(s, e)
+        Wenn c == 34 dann
+            gebe_zurueck cdv_sub(s, p, e - p)
+        Ende
+        Wenn c == 44 dann
+            gebe_zurueck cdv_sub(s, p, e - p)
+        Ende
+        Wenn c == 125 dann
+            gebe_zurueck cdv_sub(s, p, e - p)
+        Ende
+        Wenn c == 93 dann
+            gebe_zurueck cdv_sub(s, p, e - p)
+        Ende
+        e = e + 1
+    Ende
+    gebe_zurueck cdv_sub(s, p, e - p)
+Ende
+
+// SGF 文本转义: ] -> \]
+Funktion cdv_escape(s)
+    n = cdv_len(s)
+    r = ""
+    i = 0
+    Solange i < n
+        c = cdv_at(s, i)
+        Wenn c == 93 dann
+            r = cdv_cat(r, "\\]")
+        Sonst
+            r = cdv_cat(r, cdv_ch(c))
+        Ende
+        i = i + 1
+    Ende
+    gebe_zurueck r
+Ende
+
+Funktion cdv_abs(v)
+    Wenn v < 0 dann
+        gebe_zurueck 0 - v
+    Ende
+    gebe_zurueck v
+Ende
+
+Funktion cdv_min(a, b)
+    Wenn a < b dann
+        gebe_zurueck a
+    Ende
+    gebe_zurueck b
+Ende
+
+Funktion cdv_max(a, b)
+    Wenn a > b dann
+        gebe_zurueck a
+    Ende
+    gebe_zurueck b
+Ende
+
+// KataGo 训练数据增强: 8 路棋盘对称（横/纵翻转 + 转置）
+Funktion cdv_sym_count()
+    gebe_zurueck 8
+Ende
+
+Funktion cdv_sym_apply(sym, x, y, size)
+    Wenn sym == 1 dann
+        gebe_zurueck y * size + (size - 1 - x)
+    Ende
+    Wenn sym == 2 dann
+        gebe_zurueck (size - 1 - y) * size + x
+    Ende
+    Wenn sym == 3 dann
+        gebe_zurueck (size - 1 - y) * size + (size - 1 - x)
+    Ende
+    Wenn sym == 4 dann
+        gebe_zurueck x * size + y
+    Ende
+    Wenn sym == 5 dann
+        gebe_zurueck (size - 1 - x) * size + y
+    Ende
+    Wenn sym == 6 dann
+        gebe_zurueck y * size + x
+    Ende
+    Wenn sym == 7 dann
+        gebe_zurueck (size - 1 - x) * size + (size - 1 - y)
+    Ende
+    gebe_zurueck y * size + x
+Ende

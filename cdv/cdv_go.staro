@@ -1,0 +1,342 @@
+// ============================================================================
+//  Celestial Drift Vector :: cdv_go.staro
+//  za3k(OGS) 棋谱 -> KataGo 可消费 SGF 的真实转换层。
+//  规则逐条照搬 KataGo 作者 lightvector 的 ogstosgf.py:
+//    rankstr(): rank>=30 -> dan=floor(rank)-29 (上限 9d)，否则 kyu=30-floor(rank)
+//    moves: [x,y,time] -> sgfletters[x]+sgfletters[y]，负坐标 = pass
+//    RE: winner + outcome(Resign->R, Timeout->T, points->目数)
+//  输入特征规格照搬 KataGo cpp/neuralnet/nninputs.h (V7: 22 spatial + 19 global)
+// ============================================================================
+
+// KataGo ogstosgf.py rankstr 的 StarC 实现。七段 = floor(rank) >= 36
+Funktion cdv_rank_dan(floor_rank)
+    Wenn floor_rank < 30 dann
+        gebe_zurueck 0
+    Ende
+    d = floor_rank - 29
+    Wenn d > 9 dann
+        d = 9
+    Ende
+    gebe_zurueck d
+Ende
+
+Funktion cdv_rank_str(floor_rank)
+    Wenn floor_rank < -100 dann
+        gebe_zurueck "?"
+    Ende
+    d = cdv_rank_dan(floor_rank)
+    Wenn d > 0 dann
+        gebe_zurueck cdv_cat(cdv_itoa(d), "d")
+    Ende
+    k = 30 - floor_rank
+    Wenn k > 30 dann
+        k = 30
+    Ende
+    Wenn k < 1 dann
+        k = 1
+    Ende
+    gebe_zurueck cdv_cat(cdv_itoa(k), "k")
+Ende
+
+// OGS rank 异常值（官方上限 9d=floor 38；bot 账号常见 1045 等）
+Funktion cdv_rank_bad(floor_rank)
+    Wenn floor_rank < 0 dann
+        gebe_zurueck 1
+    Ende
+    Wenn floor_rank > 38 dann
+        gebe_zurueck 1
+    Ende
+    gebe_zurueck 0
+Ende
+
+Funktion cdv_black_rank(line)
+    pb = cdv_find(line, "\"black\":{", 0)
+    Wenn pb < 0 dann
+        gebe_zurueck 0 - 9999
+    Ende
+    be = cdv_find(line, "}", pb)
+    Wenn be < 0 dann
+        be = cdv_len(line)
+    Ende
+    p = cdv_find(line, "\"rank\":", pb)
+    Wenn p < 0 dann
+        gebe_zurueck 0 - 9999
+    Ende
+    Wenn p >= be dann
+        gebe_zurueck 0 - 9999
+    Ende
+    gebe_zurueck cdv_int_at(line, p + 7)
+Ende
+
+Funktion cdv_white_rank(line)
+    pw = cdv_find(line, "\"white\":{", 0)
+    Wenn pw < 0 dann
+        gebe_zurueck 0 - 9999
+    Ende
+    we = cdv_find(line, "}", pw)
+    Wenn we < 0 dann
+        we = cdv_len(line)
+    Ende
+    p = cdv_find(line, "\"rank\":", pw)
+    Wenn p < 0 dann
+        gebe_zurueck 0 - 9999
+    Ende
+    Wenn p >= we dann
+        gebe_zurueck 0 - 9999
+    Ende
+    gebe_zurueck cdv_int_at(line, p + 7)
+Ende
+
+Funktion cdv_username(line, from)
+    p = cdv_field(line, "\"username\":\"", from)
+    Wenn p < 0 dann
+        gebe_zurueck "?"
+    Ende
+    n = cdv_len(line)
+    limit = cdv_find(line, "}", from)
+    Wenn limit < 0 dann
+        limit = n
+    Ende
+    Wenn limit <= p dann
+        gebe_zurueck "?"
+    Ende
+    e = p
+    Solange e < limit
+        Wenn cdv_at(line, e) == 34 dann
+            gebe_zurueck cdv_escape(cdv_sub(line, p, e - p))
+        Ende
+        e = e + 1
+    Ende
+    gebe_zurueck cdv_escape(cdv_sub(line, p, limit - p))
+Ende
+
+Funktion cdv_is19(line)
+    w = cdv_field_int(line, "\"width\":", 0)
+    h = cdv_field_int(line, "\"height\":", 0)
+    Wenn w == 19 dann
+        Wenn h == 19 dann
+            gebe_zurueck 1
+        Ende
+    Ende
+    gebe_zurueck 0
+Ende
+
+Funktion cdv_game_id(line)
+    gebe_zurueck cdv_field_int(line, "\"game_id\":", 0)
+Ende
+
+// 真实棋盘判定：moves 必须非空。上传的职业棋谱记录只有结果、没有逐手。
+Funktion cdv_has_moves(line)
+    p = cdv_find(line, "\"moves\":", 0)
+    Wenn p < 0 dann
+        gebe_zurueck 0
+    Ende
+    Wenn cdv_at(line, p + 8) != 91 dann
+        gebe_zurueck 0
+    Ende
+    Wenn cdv_at(line, p + 9) == 93 dann
+        gebe_zurueck 0
+    Ende
+    gebe_zurueck 1
+Ende
+
+Funktion cdv_first_black(line)
+    v = cdv_field_raw(line, "\"initial_player\":\"", 0)
+    Wenn cdv_len(v) == 0 dann
+        gebe_zurueck 1
+    Ende
+    Wenn cdv_at(v, 0) == 98 dann
+        gebe_zurueck 1
+    Ende
+    gebe_zurueck 0
+Ende
+
+// SGF 坐标字母表（ogstosgf.py sgfletters）
+Funktion cdv_coord(x, y)
+    Wenn x < 0 dann
+        gebe_zurueck ""
+    Ende
+    Wenn y < 0 dann
+        gebe_zurueck ""
+    Ende
+    Wenn x > 51 dann
+        gebe_zurueck ""
+    Ende
+    Wenn y > 51 dann
+        gebe_zurueck ""
+    Ende
+    lt = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    gebe_zurueck cdv_cat(cdv_ch(cdv_at(lt, x)), cdv_ch(cdv_at(lt, y)))
+Ende
+
+// 结果标签 RE[...]
+Funktion cdv_result(line)
+    win = cdv_field_int(line, "\"winner\":", 0)
+    bp = cdv_field_int(line, "\"black_player_id\":", 0)
+    wp = cdv_field_int(line, "\"white_player_id\":", 0)
+    out = cdv_field_raw(line, "\"outcome\":\"", 0)
+    wcode = 0
+    Wenn win == bp dann
+        wcode = 1
+    Ende
+    Wenn win == wp dann
+        wcode = 2
+    Ende
+    Wenn win < -1000 dann
+        wcode = 0
+    Ende
+    Wenn bp < -1000 dann
+        wcode = 0
+    Ende
+    Wenn wp < -1000 dann
+        wcode = 0
+    Ende
+    ws = ""
+    Wenn wcode == 1 dann
+        ws = "B"
+    Ende
+    Wenn wcode == 2 dann
+        ws = "W"
+    Ende
+    tail = "?"
+    Wenn cdv_find(out, "Resign", 0) >= 0 dann
+        tail = "R"
+    Ende
+    Wenn cdv_find(out, "Timeout", 0) >= 0 dann
+        tail = "T"
+    Ende
+    Wenn cdv_find(out, "Cancellation", 0) >= 0 dann
+        tail = "F"
+    Ende
+    Wenn cdv_find(out, "Disconnection", 0) >= 0 dann
+        tail = "F"
+    Ende
+    Wenn cdv_find(out, "points", 0) >= 0 dann
+        tail = cdv_itoa(cdv_int_at(out, 0))
+    Ende
+    Wenn wcode == 0 dann
+        gebe_zurueck "RE[?]"
+    Ende
+    gebe_zurueck cdv_cat3("RE[", ws, cdv_cat(tail, "]"))
+Ende
+
+// 逐手生成 SGF 落子序列
+Funktion cdv_moves(line, first)
+    m = cdv_find(line, "\"moves\":", 0)
+    Wenn m < 0 dann
+        gebe_zurueck ""
+    Ende
+    n = cdv_len(line)
+    p = m + 8
+    Wenn cdv_at(line, p) != 91 dann
+        p = cdv_find(line, "[", m)
+    Ende
+    Wenn p < 0 dann
+        gebe_zurueck ""
+    Ende
+    p = p + 1
+    Wenn cdv_at(line, p) == 93 dann
+        gebe_zurueck ""
+    Ende
+    e = cdv_find(line, "]],", p)
+    Wenn e < 0 dann
+        e = n
+    Ende
+    r = ""
+    q = cdv_find(line, "[", p)
+    blacknext = first
+    Solange q >= 0
+        Wenn q > e dann
+            gebe_zurueck r
+        Ende
+        x = cdv_int_at(line, q + 1)
+        cm = cdv_find(line, ",", q + 1)
+        Wenn cm < 0 dann
+            gebe_zurueck r
+        Ende
+        Wenn cm > e dann
+            gebe_zurueck r
+        Ende
+        y = cdv_int_at(line, cm + 1)
+        co = cdv_coord(x, y)
+        Wenn blacknext == 1 dann
+            r = cdv_cat(r, cdv_cat3(";B[", co, "]"))
+        Sonst
+            r = cdv_cat(r, cdv_cat3(";W[", co, "]"))
+        Ende
+        blacknext = 1 - blacknext
+        q = cdv_find(line, "[", q + 1)
+    Ende
+    gebe_zurueck r
+Ende
+
+// 单局 -> 完整 SGF 文本
+Funktion cdv_sgf(line)
+    pb = cdv_find(line, "\"black\":{", 0)
+    pw = cdv_find(line, "\"white\":{", 0)
+    rb = cdv_black_rank(line)
+    rw = cdv_white_rank(line)
+    gid = cdv_game_id(line)
+    w = cdv_field_int(line, "\"width\":", 0)
+    h = cdv_field_int(line, "\"height\":", 0)
+    ha = cdv_field_int(line, "\"handicap\":", 0)
+    s = "(;FF[4]CA[UTF-8]GM[1]US[CelestialDriftVector/za3k]"
+    s = cdv_cat(s, cdv_cat3("PC[OGS: https://online-go.com/game/", cdv_itoa(gid), "]"))
+    s = cdv_cat(s, cdv_cat3("PB[", cdv_username(line, pb), "]"))
+    s = cdv_cat(s, cdv_cat3("PW[", cdv_username(line, pw), "]"))
+    s = cdv_cat(s, cdv_cat3("BR[", cdv_rank_str(rb), "]"))
+    s = cdv_cat(s, cdv_cat3("WR[", cdv_rank_str(rw), "]"))
+    Wenn w == h dann
+        s = cdv_cat(s, cdv_cat3("SZ[", cdv_itoa(w), "]"))
+    Sonst
+        s = cdv_cat(s, cdv_cat("SZ[", cdv_cat(cdv_itoa(w), cdv_cat3(":", cdv_itoa(h), "]"))))
+    Ende
+    s = cdv_cat(s, cdv_cat3("KM[", cdv_field_raw(line, "\"komi\":", 0), "]"))
+    s = cdv_cat(s, cdv_cat3("RU[", cdv_field_raw(line, "\"rules\":", 0), "]"))
+    Wenn ha > 0 dann
+        s = cdv_cat(s, cdv_cat3("HA[", cdv_itoa(ha), "]"))
+    Ende
+    rk = cdv_field_raw(line, "\"ranked\":", 0)
+    Wenn cdv_at(rk, 0) == 116 dann
+        s = cdv_cat(s, "GC[live,ranked,za3k-2025,dan7+]")
+    Sonst
+        s = cdv_cat(s, "GC[live,unranked,za3k-2025,dan7+]")
+    Ende
+    s = cdv_cat(s, cdv_result(line))
+    first = cdv_first_black(line)
+    Wenn ha > 0 dann
+        first = 0
+    Ende
+    s = cdv_cat(s, cdv_moves(line, first))
+    s = cdv_cat(s, ")\n")
+    gebe_zurueck s
+Ende
+
+// 入选判定：真实走子 + 双方段位达标 + rank 合理 + 19x19
+Funktion cdv_select(line, min_rank)
+    Wenn cdv_has_moves(line) == 0 dann
+        gebe_zurueck 0
+    Ende
+    rb = cdv_black_rank(line)
+    rw = cdv_white_rank(line)
+    Wenn rb < min_rank dann
+        gebe_zurueck 0
+    Ende
+    Wenn rw < min_rank dann
+        gebe_zurueck 0
+    Ende
+    Wenn rb > 38 dann
+        gebe_zurueck 0
+    Ende
+    Wenn rw > 38 dann
+        gebe_zurueck 0
+    Ende
+    Wenn cdv_is19(line) == 0 dann
+        gebe_zurueck 0
+    Ende
+    gebe_zurueck 1
+Ende
+
+Funktion cdv_sgf_path(gid)
+    gebe_zurueck cdv_cat3("D:/starc/cdv_v1/sgf/", cdv_itoa(gid), ".sgf")
+Ende

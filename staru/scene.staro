@@ -1,0 +1,816 @@
+// ============================================================================
+//  StarU · scene.staro —— 场景与 3D 网格库
+//  ---------------------------------------------------------------------------
+//  自然语言句子在编译期被降级成这里的函数调用：
+//
+//      cube nommé mur taille 4 1 4 à 0 0.5 0     →  S_cube("mur", 4, 1, 4, 0, .5, 0)
+//      sphère nommé dôme rayon 2 à 0 1.5 0       →  S_sphere("dôme", 2, 0, 1.5, 0, 24)
+//      exporte "maison.obj"                      →  S_exporte("maison.obj")
+//
+//  网格存在两个扁平的 int64 数组里（顶点 xyz、三角形 abc），全部用堆内存，
+//  OBJ / STL 两种格式的写出也在这里。
+// ============================================================================
+
+soit S_vx = 0           // 顶点数组：每个顶点 3 个 int64
+soit S_nv = 0
+soit S_vcap = 0
+soit S_tx = 0           // 三角形数组：每个三角形 3 个顶点号
+soit S_nt = 0
+soit S_tcap = 0
+soit S_gx = 0           // 组表：每项 (起始三角形号, 名字指针)
+soit S_ng = 0
+soit S_nom_scene = 0
+soit S_pret = 0
+
+fonction S_prepare()
+  si S_pret != 0 alors
+    retourne 0
+  fin
+  S_pret = 1
+  S_vcap = 40000
+  S_tcap = 80000
+  S_vx = S_alloue(S_vcap * 24)
+  S_tx = S_alloue(S_tcap * 24)
+  S_gx = S_alloue(4096 * 16)
+  S_nv = 0
+  S_nt = 0
+  S_ng = 0
+  retourne 0
+fin
+
+// ---------------------------------------------------------------------------
+//  场景
+// ---------------------------------------------------------------------------
+fonction S_scene(nom)
+  S_prepare()
+  S_init()
+  S_nom_scene = nom
+  S_dit_texte("scene ")
+  S_dit_texte(nom)
+  S_dit_texte(" :")
+  S_chiffres{0} = 10
+  S_ecrit_octets(S_chiffres, 1)
+  retourne 0
+fin
+
+fonction S_groupe(nom)
+  S_prepare()
+  si S_ng >= 4096 alors
+    retourne 0
+  fin
+  S_gx[S_ng * 2] = S_nt
+  S_gx[S_ng * 2 + 1] = nom
+  S_ng = S_ng + 1
+  si S_longueur(nom) > 0 alors
+    S_dit_texte("  + ")
+    S_dit_texte(nom)
+    S_chiffres{0} = 10
+    S_ecrit_octets(S_chiffres, 1)
+  fin
+  retourne 0
+fin
+
+// ---------------------------------------------------------------------------
+//  网格原子操作
+// ---------------------------------------------------------------------------
+fonction S_sommet(x, y, z)
+  S_prepare()
+  si S_nv >= S_vcap alors
+    retourne -1
+  fin
+  S_vx[S_nv * 3] = x
+  S_vx[S_nv * 3 + 1] = y
+  S_vx[S_nv * 3 + 2] = z
+  S_nv = S_nv + 1
+  retourne S_nv - 1
+fin
+
+fonction S_face(a, b, c)
+  S_prepare()
+  si S_nt >= S_tcap alors
+    retourne -1
+  fin
+  S_tx[S_nt * 3] = a
+  S_tx[S_nt * 3 + 1] = b
+  S_tx[S_nt * 3 + 2] = c
+  S_nt = S_nt + 1
+  retourne 0
+fin
+
+// ---------------------------------------------------------------------------
+//  六面体
+// ---------------------------------------------------------------------------
+fonction S_cube(nom, sx, sy, sz, px, py, pz)
+  S_prepare()
+  S_groupe(nom)
+  soit hx = sx / 2
+  soit hy = sy / 2
+  soit hz = sz / 2
+  soit b = S_nv
+  S_sommet(px - hx, py - hy, pz - hz)      // 0
+  S_sommet(px + hx, py - hy, pz - hz)      // 1
+  S_sommet(px + hx, py + hy, pz - hz)      // 2
+  S_sommet(px - hx, py + hy, pz - hz)      // 3
+  S_sommet(px - hx, py - hy, pz + hz)      // 4
+  S_sommet(px + hx, py - hy, pz + hz)      // 5
+  S_sommet(px + hx, py + hy, pz + hz)      // 6
+  S_sommet(px - hx, py + hy, pz + hz)      // 7
+  // 底 (-y)
+  S_face(b + 0, b + 1, b + 5)
+  S_face(b + 0, b + 5, b + 4)
+  // 顶 (+y)
+  S_face(b + 3, b + 6, b + 2)
+  S_face(b + 3, b + 7, b + 6)
+  // 前 (+z)
+  S_face(b + 4, b + 5, b + 6)
+  S_face(b + 4, b + 6, b + 7)
+  // 后 (-z)
+  S_face(b + 3, b + 2, b + 1)
+  S_face(b + 3, b + 1, b + 0)
+  // 右 (+x)
+  S_face(b + 1, b + 2, b + 6)
+  S_face(b + 1, b + 6, b + 5)
+  // 左 (-x)
+  S_face(b + 0, b + 4, b + 7)
+  S_face(b + 0, b + 7, b + 3)
+  retourne 0
+fin
+
+// ---------------------------------------------------------------------------
+//  球
+// ---------------------------------------------------------------------------
+fonction S_sphere(nom, r, px, py, pz, seg)
+  S_prepare()
+  S_groupe(nom)
+  si seg < 4 alors
+    seg = 4
+  fin
+  soit anneaux = seg / 2
+  si anneaux < 3 alors
+    anneaux = 3
+  fin
+  soit b = S_nv
+  // 内部环 i = 1..anneaux-1，每环 seg 个顶点（接缝不复制，j 取模绕回）
+  soit i = 1
+  tantque i < anneaux faire
+    soit th = S_dec_div(S_dec_mul(S_PI, S_dec_de(i)), S_dec_de(anneaux))
+    soit st = S_dec_sin(th)
+    soit ct = S_dec_cos(th)
+    soit j = 0
+    tantque j < seg faire
+      soit ph = S_dec_div(S_dec_mul(S_DEUX_PI, S_dec_de(j)), S_dec_de(seg))
+      S_sommet(px + S_dec_mul(r, S_dec_mul(st, S_dec_cos(ph))),
+               py + S_dec_mul(r, ct),
+               pz + S_dec_mul(r, S_dec_mul(st, S_dec_sin(ph))))
+      j = j + 1
+    fin
+    i = i + 1
+  fin
+  soit nord = S_sommet(px, py + r, pz)
+  soit sud = S_sommet(px, py - r, pz)
+  // 顶盖扇形
+  soit j = 0
+  tantque j < seg faire
+    soit j2 = j + 1
+    si j2 >= seg alors
+      j2 = 0
+    fin
+    S_face(nord, b + j2, b + j)
+    j = j + 1
+  fin
+  // 中间带：环 i-1 与环 i 之间
+  i = 1
+  tantque i < anneaux - 1 faire
+    soit r0 = b + (i - 1) * seg
+    soit r1 = b + i * seg
+    soit j = 0
+    tantque j < seg faire
+      soit j2 = j + 1
+      si j2 >= seg alors
+        j2 = 0
+      fin
+      S_face(r0 + j, r1 + j2, r1 + j)
+      S_face(r0 + j, r0 + j2, r1 + j2)
+      j = j + 1
+    fin
+    i = i + 1
+  fin
+  // 底盖扇形
+  soit bas = b + (anneaux - 2) * seg
+  j = 0
+  tantque j < seg faire
+    soit j2 = j + 1
+    si j2 >= seg alors
+      j2 = 0
+    fin
+    S_face(sud, bas + j, bas + j2)
+    j = j + 1
+  fin
+  retourne 0
+fin
+
+// ---------------------------------------------------------------------------
+//  圆柱
+// ---------------------------------------------------------------------------
+fonction S_cylindre(nom, r, h, px, py, pz, seg)
+  S_prepare()
+  S_groupe(nom)
+  si seg < 4 alors
+    seg = 4
+  fin
+  soit hy = h / 2
+  soit b = S_nv
+  // 先铺完整个底环，再铺整个顶环：
+  //   底环 i → b + i      顶环 i → b + seg + i
+  soit i = 0
+  tantque i < seg faire
+    soit ph = S_dec_div(S_dec_mul(S_DEUX_PI, S_dec_de(i)), S_dec_de(seg))
+    S_sommet(px + S_dec_mul(r, S_dec_cos(ph)), py - hy, pz + S_dec_mul(r, S_dec_sin(ph)))
+    i = i + 1
+  fin
+  i = 0
+  tantque i < seg faire
+    soit ph2 = S_dec_div(S_dec_mul(S_DEUX_PI, S_dec_de(i)), S_dec_de(seg))
+    S_sommet(px + S_dec_mul(r, S_dec_cos(ph2)), py + hy, pz + S_dec_mul(r, S_dec_sin(ph2)))
+    i = i + 1
+  fin
+  i = 0
+  tantque i < seg faire
+    soit i2 = i + 1
+    si i2 >= seg alors
+      i2 = 0
+    fin
+    S_face(b + i, b + seg + i2, b + i2)
+    S_face(b + i, b + seg + i, b + seg + i2)
+    i = i + 1
+  fin
+  // 底盖 (-y)
+  soit cb = S_sommet(px, py - hy, pz)
+  i = 0
+  tantque i < seg faire
+    soit i2 = i + 1
+    si i2 >= seg alors
+      i2 = 0
+    fin
+    S_face(cb, b + i, b + i2)
+    i = i + 1
+  fin
+  // 顶盖 (+y)
+  soit ct = S_sommet(px, py + hy, pz)
+  i = 0
+  tantque i < seg faire
+    soit i2 = i + 1
+    si i2 >= seg alors
+      i2 = 0
+    fin
+    S_face(ct, b + seg + i2, b + seg + i)
+    i = i + 1
+  fin
+  retourne 0
+fin
+
+// ---------------------------------------------------------------------------
+//  圆锥
+// ---------------------------------------------------------------------------
+fonction S_cone(nom, r, h, px, py, pz, seg)
+  S_prepare()
+  S_groupe(nom)
+  si seg < 4 alors
+    seg = 4
+  fin
+  soit hy = h / 2
+  soit b = S_nv
+  soit i = 0
+  tantque i < seg faire
+    soit ph = S_dec_div(S_dec_mul(S_DEUX_PI, S_dec_de(i)), S_dec_de(seg))
+    S_sommet(px + S_dec_mul(r, S_dec_cos(ph)), py - hy, pz + S_dec_mul(r, S_dec_sin(ph)))
+    i = i + 1
+  fin
+  soit sommet = S_sommet(px, py + hy, pz)
+  i = 0
+  tantque i < seg faire
+    soit i2 = i + 1
+    si i2 >= seg alors
+      i2 = 0
+    fin
+    S_face(b + i, sommet, b + i2)
+    i = i + 1
+  fin
+  soit cb = S_sommet(px, py - hy, pz)
+  i = 0
+  tantque i < seg faire
+    soit i2 = i + 1
+    si i2 >= seg alors
+      i2 = 0
+    fin
+    S_face(cb, b + i, b + i2)
+    i = i + 1
+  fin
+  retourne 0
+fin
+
+// ---------------------------------------------------------------------------
+//  圆环
+// ---------------------------------------------------------------------------
+fonction S_tore(nom, R, r, px, py, pz, seg)
+  S_prepare()
+  S_groupe(nom)
+  soit nu = seg
+  soit nv = seg / 2
+  si nu < 6 alors
+    nu = 6
+  fin
+  si nv < 4 alors
+    nv = 4
+  fin
+  soit b = S_nv
+  soit i = 0
+  tantque i < nu faire
+    soit u = S_dec_div(S_dec_mul(S_DEUX_PI, S_dec_de(i)), S_dec_de(nu))
+    soit j = 0
+    tantque j < nv faire
+      soit v = S_dec_div(S_dec_mul(S_DEUX_PI, S_dec_de(j)), S_dec_de(nv))
+      soit rr = R + S_dec_mul(r, S_dec_cos(v))
+      S_sommet(px + S_dec_mul(rr, S_dec_cos(u)),
+               py + S_dec_mul(r, S_dec_sin(v)),
+               pz + S_dec_mul(rr, S_dec_sin(u)))
+      j = j + 1
+    fin
+    i = i + 1
+  fin
+  i = 0
+  tantque i < nu faire
+    soit i2 = i + 1
+    si i2 >= nu alors
+      i2 = 0
+    fin
+    soit j = 0
+    tantque j < nv faire
+      soit j2 = j + 1
+      si j2 >= nv alors
+        j2 = 0
+      fin
+      soit v00 = b + i * nv + j
+      soit v01 = b + i * nv + j2
+      soit v10 = b + i2 * nv + j
+      soit v11 = b + i2 * nv + j2
+      S_face(v00, v11, v10)
+      S_face(v00, v01, v11)
+      j = j + 1
+    fin
+    i = i + 1
+  fin
+  retourne 0
+fin
+
+// ---------------------------------------------------------------------------
+//  平面
+// ---------------------------------------------------------------------------
+fonction S_plan(nom, sx, sz, px, py, pz)
+  S_prepare()
+  S_groupe(nom)
+  soit hx = sx / 2
+  soit hz = sz / 2
+  soit b = S_nv
+  S_sommet(px - hx, py, pz - hz)
+  S_sommet(px - hx, py, pz + hz)
+  S_sommet(px + hx, py, pz + hz)
+  S_sommet(px + hx, py, pz - hz)
+  S_face(b + 0, b + 1, b + 2)
+  S_face(b + 0, b + 2, b + 3)
+  retourne 0
+fin
+
+// ---------------------------------------------------------------------------
+//  导出：OBJ
+// ---------------------------------------------------------------------------
+fonction S_exporte_obj(fichier)
+  S_prepare()
+  soit capacite = S_nv * 72 + S_nt * 40 + S_ng * 40 + 2048
+  soit b = S_alloue(capacite)
+  si b == 0 alors
+    retourne 0
+  fin
+  b[0] = 0
+  b[1] = capacite - 16
+  S_tb_texte(b, "# StarU - modele 3D genere par staruc\n")
+  si S_longueur(S_nom_scene) > 0 alors
+    S_tb_texte(b, "# scene : ")
+    S_tb_texte(b, S_nom_scene)
+    S_tb_octet(b, 10)
+  fin
+  S_tb_texte(b, "# sommets : ")
+  S_tb_entier(b, S_nv)
+  S_tb_texte(b, "  faces : ")
+  S_tb_entier(b, S_nt)
+  S_tb_octet(b, 10)
+  // 顶点
+  soit i = 0
+  tantque i < S_nv faire
+    S_tb_texte(b, "v ")
+    S_tb_decimal4(b, S_vx[i * 3])
+    S_tb_octet(b, 32)
+    S_tb_decimal4(b, S_vx[i * 3 + 1])
+    S_tb_octet(b, 32)
+    S_tb_decimal4(b, S_vx[i * 3 + 2])
+    S_tb_octet(b, 10)
+    i = i + 1
+  fin
+  // 面（带分组名）
+  soit g = 0
+  i = 0
+  tantque i < S_nt faire
+    si g < S_ng alors
+      si S_gx[g * 2] == i alors
+        S_tb_texte(b, "o ")
+        S_tb_texte(b, S_gx[g * 2 + 1])
+        S_tb_octet(b, 10)
+        g = g + 1
+      fin
+    fin
+    S_tb_texte(b, "f ")
+    S_tb_entier(b, S_tx[i * 3] + 1)
+    S_tb_octet(b, 32)
+    S_tb_entier(b, S_tx[i * 3 + 1] + 1)
+    S_tb_octet(b, 32)
+    S_tb_entier(b, S_tx[i * 3 + 2] + 1)
+    S_tb_octet(b, 10)
+    i = i + 1
+  fin
+  retourne S_fichier_ecrit(fichier, b + 16, b[0])
+fin
+
+// ---------------------------------------------------------------------------
+//  导出：STL（ASCII）
+// ---------------------------------------------------------------------------
+fonction S_exporte_stl(fichier)
+  S_prepare()
+  soit capacite = S_nt * 260 + 2048
+  soit b = S_alloue(capacite)
+  si b == 0 alors
+    retourne 0
+  fin
+  b[0] = 0
+  b[1] = capacite - 16
+  S_tb_texte(b, "solid staru\n")
+  soit i = 0
+  tantque i < S_nt faire
+    soit a = S_tx[i * 3]
+    soit c = S_tx[i * 3 + 1]
+    soit d = S_tx[i * 3 + 2]
+    soit ux = S_vx[c * 3] - S_vx[a * 3]
+    soit uy = S_vx[c * 3 + 1] - S_vx[a * 3 + 1]
+    soit uz = S_vx[c * 3 + 2] - S_vx[a * 3 + 2]
+    soit wx = S_vx[d * 3] - S_vx[a * 3]
+    soit wy = S_vx[d * 3 + 1] - S_vx[a * 3 + 1]
+    soit wz = S_vx[d * 3 + 2] - S_vx[a * 3 + 2]
+    soit nx = S_dec_mul(uy, wz) - S_dec_mul(uz, wy)
+    soit ny = S_dec_mul(uz, wx) - S_dec_mul(ux, wz)
+    soit nz = S_dec_mul(ux, wy) - S_dec_mul(uy, wx)
+    soit ln = S_dec_sqrt(S_dec_mul(nx, nx) + S_dec_mul(ny, ny) + S_dec_mul(nz, nz))
+    si ln > 0 alors
+      nx = S_dec_div(nx, ln)
+      ny = S_dec_div(ny, ln)
+      nz = S_dec_div(nz, ln)
+    fin
+    S_tb_texte(b, "facet normal ")
+    S_tb_decimal4(b, nx)
+    S_tb_octet(b, 32)
+    S_tb_decimal4(b, ny)
+    S_tb_octet(b, 32)
+    S_tb_decimal4(b, nz)
+    S_tb_octet(b, 10)
+    S_tb_texte(b, "  outer loop\n")
+    S_tb_texte(b, "    vertex ")
+    S_tb_decimal4(b, S_vx[a * 3])
+    S_tb_octet(b, 32)
+    S_tb_decimal4(b, S_vx[a * 3 + 1])
+    S_tb_octet(b, 32)
+    S_tb_decimal4(b, S_vx[a * 3 + 2])
+    S_tb_octet(b, 10)
+    S_tb_texte(b, "    vertex ")
+    S_tb_decimal4(b, S_vx[c * 3])
+    S_tb_octet(b, 32)
+    S_tb_decimal4(b, S_vx[c * 3 + 1])
+    S_tb_octet(b, 32)
+    S_tb_decimal4(b, S_vx[c * 3 + 2])
+    S_tb_octet(b, 10)
+    S_tb_texte(b, "    vertex ")
+    S_tb_decimal4(b, S_vx[d * 3])
+    S_tb_octet(b, 32)
+    S_tb_decimal4(b, S_vx[d * 3 + 1])
+    S_tb_octet(b, 32)
+    S_tb_decimal4(b, S_vx[d * 3 + 2])
+    S_tb_octet(b, 10)
+    S_tb_texte(b, "  endloop\n")
+    S_tb_texte(b, "endfacet\n")
+    i = i + 1
+  fin
+  S_tb_texte(b, "endsolid staru\n")
+  retourne S_fichier_ecrit(fichier, b + 16, b[0])
+fin
+
+// ---------------------------------------------------------------------------
+//  导出：按扩展名分派
+// ---------------------------------------------------------------------------
+fonction S_resume(fichier, quoi, ok)
+  S_init()
+  S_ligne[0] = 0
+  S_ligne[1] = 4000
+  si ok == 0 alors
+    S_tb_texte(S_ligne, "  !! echec d'ecriture : ")
+    S_tb_texte(S_ligne, fichier)
+  sinon
+    S_tb_texte(S_ligne, "  -> ")
+    S_tb_texte(S_ligne, quoi)
+    S_tb_texte(S_ligne, " : ")
+    S_tb_texte(S_ligne, fichier)
+    S_tb_texte(S_ligne, "  (")
+    S_tb_entier(S_ligne, S_nv)
+    S_tb_texte(S_ligne, " sommets, ")
+    S_tb_entier(S_ligne, S_nt)
+    S_tb_texte(S_ligne, " faces)")
+  fin
+  S_tb_octet(S_ligne, 10)
+  S_ecrit_octets(S_ligne + 16, S_ligne[0])
+  retourne ok
+fin
+
+fonction S_exporte(fichier)
+  S_prepare()
+  soit n = S_longueur(fichier)
+  si n > 4 alors
+    // .obj
+    si fichier{n - 3} == 111 et fichier{n - 2} == 98 et fichier{n - 1} == 106 alors
+      soit r = S_exporte_obj(fichier)
+      S_resume(fichier, "OBJ", r)
+      retourne r
+    fin
+    // .stl
+    si fichier{n - 3} == 115 et fichier{n - 2} == 116 et fichier{n - 1} == 108 alors
+      soit r = S_exporte_stl(fichier)
+      S_resume(fichier, "STL", r)
+      retourne r
+    fin
+  fin
+  soit r = S_exporte_obj(fichier)
+  S_resume(fichier, "OBJ", r)
+  retourne r
+fin
+
+// ===========================================================================
+//  Qianji San（千机伞）部件几何 —— 全部用 S_sommet / S_face 手造，
+//  不新增任何语言关键字，编译器零改动。
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+//  绕 Y 轴旋转的盒子（齿、伞骨、铰链、刀柄通用）
+// ---------------------------------------------------------------------------
+fonction S_box_rot(nom : texte, cx : décimal, cy : décimal, cz : décimal, sx : décimal, sy : décimal, sz : décimal, ang : décimal)
+  S_prepare()
+  S_groupe(nom)
+  soit hx = sx / 2
+  soit hy = sy / 2
+  soit hz = sz / 2
+  soit ca = S_dec_cos(ang)
+  soit sa = S_dec_sin(ang)
+  // 顶点顺序与 S_cube 一致（0..7 字面，非二进制位序），面表直接复用 S_cube
+  soit b = S_nv
+  S_sommet(cx + 0 - S_dec_mul(hx, ca) + 0 - S_dec_mul(hz, sa), cy - hy, cz + S_dec_mul(hx, sa) + 0 - S_dec_mul(hz, ca))
+  S_sommet(cx + S_dec_mul(hx, ca) + 0 - S_dec_mul(hz, sa), cy - hy, cz + 0 - S_dec_mul(hx, sa) + 0 - S_dec_mul(hz, ca))
+  S_sommet(cx + S_dec_mul(hx, ca) + 0 - S_dec_mul(hz, sa), cy + hy, cz + 0 - S_dec_mul(hx, sa) + 0 - S_dec_mul(hz, ca))
+  S_sommet(cx + 0 - S_dec_mul(hx, ca) + 0 - S_dec_mul(hz, sa), cy + hy, cz + S_dec_mul(hx, sa) + 0 - S_dec_mul(hz, ca))
+  S_sommet(cx + 0 - S_dec_mul(hx, ca) + S_dec_mul(hz, sa), cy - hy, cz + S_dec_mul(hx, sa) + S_dec_mul(hz, ca))
+  S_sommet(cx + S_dec_mul(hx, ca) + S_dec_mul(hz, sa), cy - hy, cz + 0 - S_dec_mul(hx, sa) + S_dec_mul(hz, ca))
+  S_sommet(cx + S_dec_mul(hx, ca) + S_dec_mul(hz, sa), cy + hy, cz + 0 - S_dec_mul(hx, sa) + S_dec_mul(hz, ca))
+  S_sommet(cx + 0 - S_dec_mul(hx, ca) + S_dec_mul(hz, sa), cy + hy, cz + S_dec_mul(hx, sa) + S_dec_mul(hz, ca))
+  // 面表与 S_cube 完全一致（已验证法向朝外）
+  S_face(b + 0, b + 1, b + 5)
+  S_face(b + 0, b + 5, b + 4)
+  S_face(b + 3, b + 6, b + 2)
+  S_face(b + 3, b + 7, b + 6)
+  S_face(b + 4, b + 5, b + 6)
+  S_face(b + 4, b + 6, b + 7)
+  S_face(b + 3, b + 2, b + 1)
+  S_face(b + 3, b + 1, b + 0)
+  S_face(b + 1, b + 2, b + 6)
+  S_face(b + 1, b + 6, b + 5)
+  S_face(b + 0, b + 4, b + 7)
+  S_face(b + 0, b + 7, b + 3)
+  retourne 0
+fin
+
+// ---------------------------------------------------------------------------
+//  莲花花瓣楔形厚板：内弧 r0 → 外弧 r1，角向半宽 w0 → w1（收窄成花瓣尖），
+//  尖端额外长 tip，厚度 ep，绕 Y 轴倾角 tilt（外端下弯）。
+//  10 个顶点（顶面 5 + 底面 5），16 个三角形，闭合流形。
+// ---------------------------------------------------------------------------
+fonction S_petale(nom : texte, ang : décimal, r0 : décimal, r1 : décimal, w0 : décimal, w1 : décimal, tip : décimal, ep : décimal, y0 : décimal, tilt : décimal)
+  S_prepare()
+  S_groupe(nom)
+  soit st = S_dec_sin(tilt)
+  soit a0 = ang - w0
+  soit a1 = ang + w0
+  soit a2 = ang - w1
+  soit a3 = ang + w1
+  soit a4 = ang
+  soit b = S_nv
+  // 顶面 5 点：内左、内右、外左、外右、尖端
+  S_sommet(S_dec_mul(r0, S_dec_cos(a0)), y0 - S_dec_mul(st, r0), S_dec_mul(r0, S_dec_sin(a0)))
+  S_sommet(S_dec_mul(r0, S_dec_cos(a1)), y0 - S_dec_mul(st, r0), S_dec_mul(r0, S_dec_sin(a1)))
+  S_sommet(S_dec_mul(r1, S_dec_cos(a2)), y0 - S_dec_mul(st, r1), S_dec_mul(r1, S_dec_sin(a2)))
+  S_sommet(S_dec_mul(r1, S_dec_cos(a3)), y0 - S_dec_mul(st, r1), S_dec_mul(r1, S_dec_sin(a3)))
+  S_sommet(S_dec_mul(r1 + tip, S_dec_cos(a4)), y0 - S_dec_mul(st, r1 + tip), S_dec_mul(r1 + tip, S_dec_sin(a4)))
+  // 底面 5 点（沿 -y 偏移 ep）
+  S_sommet(S_dec_mul(r0, S_dec_cos(a0)), y0 - S_dec_mul(st, r0) - ep, S_dec_mul(r0, S_dec_sin(a0)))
+  S_sommet(S_dec_mul(r0, S_dec_cos(a1)), y0 - S_dec_mul(st, r0) - ep, S_dec_mul(r0, S_dec_sin(a1)))
+  S_sommet(S_dec_mul(r1, S_dec_cos(a2)), y0 - S_dec_mul(st, r1) - ep, S_dec_mul(r1, S_dec_sin(a2)))
+  S_sommet(S_dec_mul(r1, S_dec_cos(a3)), y0 - S_dec_mul(st, r1) - ep, S_dec_mul(r1, S_dec_sin(a3)))
+  S_sommet(S_dec_mul(r1 + tip, S_dec_cos(a4)), y0 - S_dec_mul(st, r1 + tip) - ep, S_dec_mul(r1 + tip, S_dec_sin(a4)))
+  // 顶面（法向 +y）：五边形 0-1-3-4-2 扇从 0
+  S_face(b + 0, b + 1, b + 3)
+  S_face(b + 0, b + 3, b + 4)
+  S_face(b + 0, b + 4, b + 2)
+  // 底面（法向 -y）：五边形 5-6-8-9-7
+  S_face(b + 5, b + 8, b + 6)
+  S_face(b + 5, b + 7, b + 8)
+  S_face(b + 7, b + 9, b + 8)
+  // 内边（法向朝圆心）：v0-v1 与 v5-v6
+  S_face(b + 0, b + 6, b + 1)
+  S_face(b + 0, b + 5, b + 6)
+  // 右壁：v1-v3 与 v6-v8
+  S_face(b + 1, b + 8, b + 3)
+  S_face(b + 1, b + 6, b + 8)
+  // 左壁：v0-v2 与 v5-v7
+  S_face(b + 0, b + 2, b + 7)
+  S_face(b + 0, b + 7, b + 5)
+  // 尖端右斜面：v3-v4 与 v8-v9
+  S_face(b + 4, b + 3, b + 9)
+  S_face(b + 3, b + 8, b + 9)
+  // 尖端左斜面：v2-v4 与 v7-v9
+  S_face(b + 2, b + 4, b + 9)
+  S_face(b + 2, b + 9, b + 7)
+  retourne 0
+fin
+
+// ---------------------------------------------------------------------------
+//  齿轮：主盘（圆柱）+ dents 个旋转齿盒
+// ---------------------------------------------------------------------------
+fonction S_engrenage(nom : texte, r : décimal, dents : entier, ep : décimal, px : décimal, py : décimal, pz : décimal, seg : entier)
+  S_cylindre(nom, S_dec_mul(r, 0.8), ep, px, py, pz, seg)
+  soit i = 0
+  tantque i < dents faire
+    soit ang = S_dec_div(S_dec_mul(S_DEUX_PI, S_dec_de(i)), S_dec_de(dents))
+    soit r0 = S_dec_mul(r, 0.9)
+    S_box_rot(nom,
+              px + S_dec_mul(r0, S_dec_cos(ang)),
+              py,
+              pz + S_dec_mul(r0, S_dec_sin(ang)),
+              S_dec_mul(r, 0.3), S_dec_mul(ep, 0.9), S_dec_mul(r, 0.25), ang)
+    i = i + 1
+  fin
+  retourne 0
+fin
+
+// ---------------------------------------------------------------------------
+//  晶核：上下双锥（八面体式），顶点在 ±h/2
+// ---------------------------------------------------------------------------
+fonction S_cristal(nom : texte, r : décimal, h : décimal, px : décimal, py : décimal, pz : décimal, seg : entier)
+  S_prepare()
+  S_groupe(nom)
+  soit hy = h / 2
+  soit b = S_nv
+  soit i = 0
+  tantque i < seg faire
+    soit ph = S_dec_div(S_dec_mul(S_DEUX_PI, S_dec_de(i)), S_dec_de(seg))
+    S_sommet(px + S_dec_mul(r, S_dec_cos(ph)), py, pz + S_dec_mul(r, S_dec_sin(ph)))
+    i = i + 1
+  fin
+  soit haut = S_sommet(px, py + hy, pz)
+  soit bas = S_sommet(px, py - hy, pz)
+  i = 0
+  tantque i < seg faire
+    soit i2 = i + 1
+    si i2 >= seg alors
+      i2 = 0
+    fin
+    S_face(b + i, haut, b + i2)
+    S_face(bas, b + i, b + i2)
+    i = i + 1
+  fin
+  retourne 0
+fin
+
+// ===========================================================================
+//  Qianji San（千机伞）—— 整伞组装。
+//  设计：伞杆 3 段伸缩 + 黄铜环/铰链；伞盖为内外两圈互锁莲花瓣 + 8 齿轮 +
+//  8 伞骨；4 片刀刃沿伞骨半展开（动态变形姿态）；伞顶枪尖；黑曜石手柄缠皮革，
+//  柄底晶核；四周浮尘颗粒。全部由上面的基本体 / S_petale / S_engrenage 构成。
+// ===========================================================================
+
+fonction S_qianji_tige()
+  // 伞杆：3 段伸缩（gunmetal 深）
+  S_cylindre("tige", 0.15, 2.8, 0, 1.4, 0, 12)
+  S_cylindre("tige", 0.12, 2.4, 0, 3.8, 0, 12)
+  S_cylindre("tige", 0.09, 2.2, 0, 5.9, 0, 12)
+  // 黄铜环 / 铰链（brass）
+  S_tore("brass", 0.15, 0.05, 0, 2.8, 0, 12)
+  S_tore("brass", 0.12, 0.045, 0, 5.0, 0, 12)
+  S_box_rot("brass", 0, 2.8, 0, 0.4, 0.22, 0.4, 0.5)
+  S_box_rot("brass", 0, 5.0, 0, 0.32, 0.18, 0.32, 1.1)
+  // 伞顶枪尖（pointe）
+  S_cone("pointe", 0.20, 1.0, 0, 7.5, 0, 8)
+  retourne 0
+fin
+
+fonction S_qianji_canope()
+  // 中央圆盘（盖住花瓣根部）
+  S_cylindre("canopee", 0.9, 0.16, 0, 5.7, 0, 16)
+  // 外圈 12 片大莲花瓣（互锁金属片，重叠成伞面）
+  soit i = 0
+  tantque i < 12 faire
+    soit ang = S_dec_div(S_dec_mul(S_DEUX_PI, S_dec_de(i)), S_dec_de(12))
+    S_petale("canopee_ext", ang, 0.9, 3.8, 0.50, 0.28, 0.4, 0.07, 5.5, 0.38)
+    i = i + 1
+  fin
+  // 内圈 12 片小花瓣（交错 15°，与外圈互锁）
+  i = 0
+  tantque i < 12 faire
+    soit ang = S_dec_div(S_dec_mul(S_DEUX_PI, S_dec_de(i)), S_dec_de(12))
+    soit ang2 = ang + S_dec_div(S_PI, S_dec_de(12))
+    S_petale("canopee_int", ang2, 0.45, 2.3, 0.55, 0.32, 0.25, 0.06, 5.8, 0.50)
+    i = i + 1
+  fin
+  // 12 个微机械齿轮（花瓣根部，黄铜）
+  i = 0
+  tantque i < 12 faire
+    soit ang = S_dec_div(S_dec_mul(S_DEUX_PI, S_dec_de(i)), S_dec_de(12))
+    S_engrenage("engrenage", 0.24, 10, 0.12,
+                S_dec_mul(0.85, S_dec_cos(ang)), 5.55, S_dec_mul(0.85, S_dec_sin(ang)), 12)
+    i = i + 1
+  fin
+  // 12 根短伞骨（baleines，藏花瓣根部下方）
+  i = 0
+  tantque i < 12 faire
+    soit ang = S_dec_div(S_dec_mul(S_DEUX_PI, S_dec_de(i)), S_dec_de(12))
+    S_box_rot("baleine", S_dec_mul(0.9, S_dec_cos(ang)), 5.2, S_dec_mul(0.9, S_dec_sin(ang)),
+              0.05, 0.05, 1.4, ang)
+    i = i + 1
+  fin
+  retourne 0
+fin
+
+fonction S_qianji_lames()
+  // 4 片折叠刀刃沿伞骨半展开：2 片大幅展开（动态变形中），2 片收拢
+  soit i = 0
+  tantque i < 4 faire
+    // 刀刃放在花瓣间隙（偏移 15°），从伞面下探出，部分展开
+    soit ang = S_dec_div(S_dec_mul(S_DEUX_PI, S_dec_de(i)), S_dec_de(4))
+    soit ang2 = ang + S_dec_div(S_PI, S_dec_de(12))
+    soit tilt = 0.40
+    si (i % 2) == 0 alors
+      tilt = 1.05
+    fin
+    S_petale("lame", ang2, 1.1, 2.6, 0.11, 0.035, 0.6, 0.04, 4.3, tilt)
+    i = i + 1
+  fin
+  retourne 0
+fin
+
+fonction S_qianji_poignee()
+  // 主手柄（黑曜石）
+  S_cylindre("poignee", 0.22, 1.5, 0, -0.75, 0, 12)
+  // 皮革缠绕 4 圈
+  soit k = 0
+  tantque k < 4 faire
+    S_tore("cuir", 0.24, 0.05, 0, -0.3 - S_dec_mul(S_dec_de(k), 0.28), 0, 10)
+    k = k + 1
+  fin
+  // 柄底晶核（cyan 能量）
+  S_cristal("cristal", 0.28, 0.65, 0, -1.8, 0, 6)
+  retourne 0
+fin
+
+fonction S_qianji_particules()
+  // 浮尘 / 能量颗粒绕伞盘旋
+  S_sphere("particules", 0.03, 1.8, 5.8, 1.2, 6)
+  S_sphere("particules", 0.025, -2.2, 4.9, -1.0, 6)
+  S_sphere("particules", 0.035, 0.8, 3.2, -2.4, 6)
+  S_sphere("particules", 0.03, -1.5, 6.5, 2.0, 6)
+  S_sphere("particules", 0.02, 2.8, 2.2, 0.5, 6)
+  S_sphere("particules", 0.03, -0.6, 1.0, 2.8, 6)
+  S_sphere("particules", 0.025, 1.4, -0.5, 2.2, 6)
+  S_sphere("particules", 0.03, -2.6, 3.8, -1.8, 6)
+  S_sphere("particules", 0.02, 0.3, 7.2, -0.8, 6)
+  S_sphere("particules", 0.03, 2.4, 0.5, -2.0, 6)
+  retourne 0
+fin
+
+fonction S_qianji()
+  S_qianji_tige()
+  S_qianji_canope()
+  S_qianji_lames()
+  S_qianji_poignee()
+  S_qianji_particules()
+  retourne 0
+fin

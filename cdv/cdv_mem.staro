@@ -1,0 +1,100 @@
+// ============================================================================
+//  Celestial Drift Vector :: cdv_mem.staro
+//  int32 动态数组（StarC 内建数组只读、无元素赋值，本层在 .staro 造出可写数组）。
+//  布局: buf = alloc(n*4)，第 i 个 int32 存于字节 [4i, 4i+3] 小端。
+//  零外部调用，纯 alloc/raw_setbyte/raw_byteat 组合。
+// ============================================================================
+
+// 新建 n 个 int32 的数组（清零）
+Funktion mem_new(n)
+    b = alloc(n * 4)
+    i = 0
+    Solange i < n * 4
+        raw_setbyte(b, i, 0)
+        i = i + 1
+    Ende
+    gebe_zurueck b
+Ende
+
+// floor 除法（负数向下取整），用于字节分解
+Funktion mem_fdiv(a, d)
+    q = a / d
+    r = a % d
+    Wenn r < 0 dann
+        q = q - 1
+    Ende
+    gebe_zurueck q
+Ende
+
+// 写 int32（小端补码，正确支持负数）
+// 用 floor 除法逐字节分解，避免大常数 32 位除法陷阱
+Funktion mem_w32(buf, idx, v)
+    o = idx * 4
+    b0 = v % 256
+    Wenn b0 < 0 dann
+        b0 = b0 + 256
+    Ende
+    b1 = mem_fdiv(v, 256) % 256
+    Wenn b1 < 0 dann
+        b1 = b1 + 256
+    Ende
+    b2 = mem_fdiv(v, 65536) % 256
+    Wenn b2 < 0 dann
+        b2 = b2 + 256
+    Ende
+    b3 = mem_fdiv(v, 16777216) % 256
+    Wenn b3 < 0 dann
+        b3 = b3 + 256
+    Ende
+    raw_setbyte(buf, o, b0)
+    raw_setbyte(buf, o + 1, b1)
+    raw_setbyte(buf, o + 2, b2)
+    raw_setbyte(buf, o + 3, b3)
+    gebe_zurueck 0
+Ende
+
+// 读 int32（小端补码，符号扩展）。
+// 规避编译器对 2^32 常量减法的截断 bug：负值用 low24 - 16777216*(256-b3) 表达
+Funktion mem_r32(buf, idx)
+    o = idx * 4
+    b0 = raw_byteat(buf, o)
+    b1 = raw_byteat(buf, o + 1)
+    b2 = raw_byteat(buf, o + 2)
+    b3 = raw_byteat(buf, o + 3)
+    low = b0 + b1 * 256 + b2 * 65536
+    Wenn b3 >= 128 dann
+        gebe_zurueck low - 16777216 * (256 - b3)
+    Ende
+    gebe_zurueck low + b3 * 16777216
+Ende
+
+// 数组填充
+Funktion mem_fill(buf, n, v)
+    i = 0
+    Solange i < n
+        mem_w32(buf, i, v)
+        i = i + 1
+    Ende
+    gebe_zurueck 0
+Ende
+
+// 复制 src -> dst 共 n 个
+Funktion mem_copy(dst, src, n)
+    i = 0
+    Solange i < n
+        mem_w32(dst, i, mem_r32(src, i))
+        i = i + 1
+    Ende
+    gebe_zurueck 0
+Ende
+
+// 读 double 精度检查用（转字符串，便于自检）——实际不用，仅占位
+Funktion mem_sum(buf, n)
+    s = 0
+    i = 0
+    Solange i < n
+        s = s + mem_r32(buf, i)
+        i = i + 1
+    Ende
+    gebe_zurueck s
+Ende

@@ -1,0 +1,235 @@
+// ============================================================================
+//  StarU · noyau.staro —— 内核库
+//  ---------------------------------------------------------------------------
+//  编译器不提供任何内置函数。下面这些能力全部用 StarU 自己写：
+//    内存分配、控制台输出、字符串长度、缓冲区拼装、整数/定点数转文本、文件写入
+//
+//  底层只有 kernel32 的 7 个系统调用（Windows 自带，不算第三方依赖）。
+// ============================================================================
+
+lier "kernel32.dll!GetStdHandle"
+lier "kernel32.dll!WriteFile"
+lier "kernel32.dll!CreateFileA"
+lier "kernel32.dll!CloseHandle"
+lier "kernel32.dll!GetProcessHeap"
+lier "kernel32.dll!HeapAlloc"
+lier "kernel32.dll!SetConsoleOutputCP"
+
+// ---- 全局状态 ----
+soit S_tas = 0          // 进程堆句柄
+soit S_hsortie = 0      // stdout 句柄
+soit S_ecrit4 = 0       // WriteFile 要的「已写字节数」存放处（8 字节）
+soit S_ligne = 0        // 行缓冲（4096）
+soit S_chiffres = 0     // 数字倒序暂存（64）
+soit S_init_fait = 0
+
+// ---------------------------------------------------------------------------
+//  内存
+// ---------------------------------------------------------------------------
+fonction S_alloue(n)
+  si S_tas == 0 alors
+    S_tas = GetProcessHeap()
+  fin
+  retourne HeapAlloc(S_tas, 8, n)
+fin
+
+fonction S_init()
+  si S_init_fait != 0 alors
+    retourne 0
+  fin
+  S_init_fait = 1
+  SetConsoleOutputCP(65001)
+  S_ecrit4 = S_alloue(16)
+  S_ligne = S_alloue(4096)
+  S_chiffres = S_alloue(64)
+  S_hsortie = GetStdHandle(-11)
+  retourne 0
+fin
+
+// ---------------------------------------------------------------------------
+//  控制台输出
+// ---------------------------------------------------------------------------
+fonction S_ecrit_octets(p, n)
+  si n <= 0 alors
+    retourne 0
+  fin
+  si S_hsortie == 0 alors
+    S_init()
+  fin
+  WriteFile(S_hsortie, p, n, S_ecrit4, 0)
+  retourne n
+fin
+
+fonction S_longueur(s)
+  soit i = 0
+  tantque s{i} != 0 faire
+    i = i + 1
+  fin
+  retourne i
+fin
+
+fonction S_ecrit_texte(s)
+  retourne S_ecrit_octets(s, S_longueur(s))
+fin
+
+// ---------------------------------------------------------------------------
+//  缓冲：b[0]=长度, b[1]=容量, 数据在 b{16+i}
+// ---------------------------------------------------------------------------
+fonction S_tb_octet(b, c)
+  soit n = b[0]
+  si n >= b[1] alors
+    retourne -1
+  fin
+  b{16 + n} = c
+  b[0] = n + 1
+  retourne n
+fin
+
+fonction S_tb_texte(b, s)
+  soit i = 0
+  tantque s{i} != 0 faire
+    S_tb_octet(b, s{i})
+    i = i + 1
+  fin
+  retourne i
+fin
+
+// 十进制整数 → 文本（追加到缓冲）
+fonction S_tb_entier(b, v)
+  si v < 0 alors
+    S_tb_octet(b, 45)
+    v = 0 - v
+  fin
+  si v == 0 alors
+    S_tb_octet(b, 48)
+    retourne 0
+  fin
+  soit i = 0
+  tantque v > 0 faire
+    S_chiffres{i} = 48 + (v % 10)
+    v = v / 10
+    i = i + 1
+  fin
+  tantque i > 0 faire
+    i = i - 1
+    S_tb_octet(b, S_chiffres{i})
+  fin
+  retourne 0
+fin
+
+// 定点小数（1e-6 为 1）→ 文本，固定 6 位小数
+fonction S_tb_decimal(b, v)
+  si v < 0 alors
+    S_tb_octet(b, 45)
+    v = 0 - v
+  fin
+  S_tb_entier(b, v / 1000000)
+  S_tb_octet(b, 46)
+  soit f = v % 1000000
+  soit k = 100000
+  tantque k > 0 faire
+    S_tb_octet(b, 48 + ((f / k) % 10))
+    k = k / 10
+  fin
+  retourne 0
+fin
+
+// 定点小数 → 文本，保留 4 位小数并四舍五入（导出 3D 文件时用，去掉 1e-6 级噪声）
+fonction S_tb_decimal4(b, v)
+  si v < 0 alors
+    S_tb_octet(b, 45)
+    v = 0 - v
+  fin
+  soit t = (v + 50) / 100
+  S_tb_entier(b, t / 10000)
+  S_tb_octet(b, 46)
+  soit f = t % 10000
+  soit k = 1000
+  tantque k > 0 faire
+    S_tb_octet(b, 48 + ((f / k) % 10))
+    k = k / 10
+  fin
+  retourne 0
+fin
+
+// ---------------------------------------------------------------------------
+//  affiche 落地（编译器把 affiche 降级成这三个函数）
+// ---------------------------------------------------------------------------
+fonction S_affiche_texte(s)
+  S_init()
+  S_ecrit_octets(s, S_longueur(s))
+  S_chiffres{0} = 10
+  S_ecrit_octets(S_chiffres, 1)
+  retourne 0
+fin
+
+fonction S_affiche_entier(v)
+  S_init()
+  S_ligne[0] = 0
+  S_ligne[1] = 4000
+  S_tb_entier(S_ligne, v)
+  S_tb_octet(S_ligne, 10)
+  S_ecrit_octets(S_ligne + 16, S_ligne[0])
+  retourne 0
+fin
+
+fonction S_affiche_decimal(v)
+  S_init()
+  S_ligne[0] = 0
+  S_ligne[1] = 4000
+  S_tb_decimal(S_ligne, v)
+  S_tb_octet(S_ligne, 10)
+  S_ecrit_octets(S_ligne + 16, S_ligne[0])
+  retourne 0
+fin
+
+// 无换行输出（affiche 多个值时用）
+fonction S_montre_entier(v)
+  S_init()
+  S_ligne[0] = 0
+  S_ligne[1] = 4000
+  S_tb_entier(S_ligne, v)
+  S_ecrit_octets(S_ligne + 16, S_ligne[0])
+  retourne 0
+fin
+
+fonction S_montre_decimal(v)
+  S_init()
+  S_ligne[0] = 0
+  S_ligne[1] = 4000
+  S_tb_decimal(S_ligne, v)
+  S_ecrit_octets(S_ligne + 16, S_ligne[0])
+  retourne 0
+fin
+
+// 无换行输出（库内部用）
+fonction S_dit_texte(s)
+  S_init()
+  S_ecrit_octets(s, S_longueur(s))
+  retourne 0
+fin
+
+fonction S_dit_entier(v)
+  S_init()
+  S_ligne[0] = 0
+  S_ligne[1] = 4000
+  S_tb_entier(S_ligne, v)
+  S_ecrit_octets(S_ligne + 16, S_ligne[0])
+  retourne 0
+fin
+
+// ---------------------------------------------------------------------------
+//  文件
+// ---------------------------------------------------------------------------
+// CreateFileA(路径, GENERIC_WRITE=0x40000000, 0, 0, CREATE_ALWAYS=2,
+//             FILE_ATTRIBUTE_NORMAL=0x80, 0)
+fonction S_fichier_ecrit(chemin, p, n)
+  S_init()
+  soit h = CreateFileA(chemin, 1073741824, 0, 0, 2, 128, 0)
+  si h == -1 alors
+    retourne 0
+  fin
+  WriteFile(h, p, n, S_ecrit4, 0)
+  CloseHandle(h)
+  retourne 1
+fin

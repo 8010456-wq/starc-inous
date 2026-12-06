@@ -1,0 +1,91 @@
+// ============================================================================
+//  Celestial Drift Vector :: cdv_net.staro
+//  V1-flash-lite 网络规格与参数量解析式计数。
+//  规格逐字取自 KataGo 官方:
+//    python/katago/train/modelconfigs.py : b40c256
+//      version=15, trunk_num_channels=256, mid_num_channels=256,
+//      gpool_num_channels=64, p1_num_channels=48, g1_num_channels=48,
+//      v1_num_channels=96, sbv2_num_channels=112, v2_size=128,
+//      num_scorebeliefs=8, block_kind=rconv1..rconv40
+//    python/katago/train/modelconfigs.py : get_num_bin_input_features=22,
+//      get_num_global_input_features=19
+//    cpp/neuralnet/nninputs.h : V7 = 22 spatial + 19 global,
+//      MAX_NN_POLICY_SIZE = 19*19+1 = 362
+//  V1-flash-lite = 官方 b40c256 的 lite 版：通道规格全部保留，主干 40->32 块，
+//  目的把初版参数量压到 50M 级。
+//  注意：以下是逐层解析式计数（卷积权重 + norm gamma/beta + 线性层），
+//  不是 PyTorch sum(p.numel()) 的实测值；实测需在 KataGo 训练环境核对。
+// ============================================================================
+
+Funktion cdv_net_bin_features()
+    gebe_zurueck 22
+Ende
+
+Funktion cdv_net_global_features()
+    gebe_zurueck 19
+Ende
+
+Funktion cdv_net_policy_size()
+    gebe_zurueck 19 * 19 + 1
+Ende
+
+Funktion cdv_net_stem(c)
+    gebe_zurueck 22 * c * 9 + 2 * c
+Ende
+
+Funktion cdv_net_block(c, m)
+    gebe_zurueck 2 * c * m * 9 + 4 * c
+Ende
+
+Funktion cdv_net_gpool_extra(c, g)
+    gebe_zurueck 2 * c * g + 2 * g
+Ende
+
+Funktion cdv_net_policy(c, p)
+    ps = cdv_net_policy_size()
+    gebe_zurueck c * p + 2 * p + p * 361 * ps + ps
+Ende
+
+Funktion cdv_net_value(c, v, v2)
+    gebe_zurueck c * v + 2 * v + v * 361 * v2 + v2
+Ende
+
+Funktion cdv_net_total(blocks, gblocks, c, m, g, p, v, v2)
+    t = cdv_net_stem(c)
+    t = t + blocks * cdv_net_block(c, m)
+    t = t + gblocks * cdv_net_gpool_extra(c, g)
+    t = t + cdv_net_policy(c, p)
+    t = t + cdv_net_value(c, v, v2)
+    gebe_zurueck t
+Ende
+
+Funktion cdv_net_report(blocks, gblocks, c, m, g, p, g1, v, v2, sbv2, nsb)
+    cdv_puts("[NET] Celestial Drift Vector / V1-flash-lite")
+    cdv_nl()
+    cdv_puts("[NET] base = KataGo official b40c256 (version 15) lite")
+    cdv_nl()
+    cdv_kv("[NET] blocks=", blocks)
+    cdv_kv("[NET] gpool_blocks=", gblocks)
+    cdv_kv("[NET] trunk_channels=", c)
+    cdv_kv("[NET] mid_channels=", m)
+    cdv_kv("[NET] gpool_channels=", g)
+    cdv_kv("[NET] p1_channels=", p)
+    cdv_kv("[NET] g1_channels=", g1)
+    cdv_kv("[NET] v1_channels=", v)
+    cdv_kv("[NET] v2_size=", v2)
+    cdv_kv("[NET] sbv2_channels=", sbv2)
+    cdv_kv("[NET] num_scorebeliefs=", nsb)
+    cdv_kv("[NET] bin_input_features=", cdv_net_bin_features())
+    cdv_kv("[NET] global_input_features=", cdv_net_global_features())
+    cdv_kv("[NET] policy_outputs=", cdv_net_policy_size())
+    cdv_kv("[NET]   stem_params=", cdv_net_stem(c))
+    cdv_kv("[NET]   one_block_params=", cdv_net_block(c, m))
+    cdv_kv("[NET]   trunk_params=", blocks * cdv_net_block(c, m) + gblocks * cdv_net_gpool_extra(c, g))
+    cdv_kv("[NET]   policy_head_params=", cdv_net_policy(c, p))
+    cdv_kv("[NET]   value_head_params=", cdv_net_value(c, v, v2))
+    total = cdv_net_total(blocks, gblocks, c, m, g, p, v, v2)
+    cdv_kv("[NET] TOTAL_PARAMS=", total)
+    cdv_kv("[NET] TOTAL_MB_fp32=", total * 4 / 1048576)
+    cdv_kvs("[NET] count_kind=", "analytic (conv+norm+linear), NOT pytorch numel")
+    gebe_zurueck total
+Ende

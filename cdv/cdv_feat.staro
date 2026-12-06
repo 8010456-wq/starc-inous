@@ -1,0 +1,343 @@
+// ============================================================================
+//  Celestial Drift Vector :: cdv_feat.staro
+//  从 SGF 落子序列重建局面，并提取 KataGo V7 空间特征（22 通道，19x19）。
+//  KataGo cpp/neuralnet/nninputs.h V7 空间特征（部分实现，试水版）:
+//    ch0  当前玩家子
+//    ch1  对手子
+//    ch2  空点
+//    ch3  上一手（当前玩家）
+//    ch4  上一手（对手）
+//    ch5  劫点（0/1）
+//    ch6  当前玩家提子数
+//    ch7  对手提子数
+//    ch8  禁入点
+//    ch9  当前玩家 4 方向邻接气
+//    ch10 对手 4 方向邻接气
+//  全量 22 通道是生产目标；试水版实现核心 11 通道验证训练循环链路。
+//  棋盘 19x19，索引 v = y*19 + x。
+// ============================================================================
+
+// 棋盘 int32 数组: 0=空 1=黑 2=白，size 19x19
+Funktion feat_board_new()
+    b = mem_new(361)
+    i = 0
+    Solange i < 361
+        mem_w32(b, i, 0)
+        i = i + 1
+    Ende
+    gebe_zurueck b
+Ende
+
+// 从 SGF 文本解析一手落子。p 指向 ";B[" 或 ";W["。返回坐标或 -1 若 pass。
+// color: 1=黑 2=白。*out_v 通过返回值编码（v*3+color-1）避免传引用。
+Funktion feat_parse_move(s, p)
+    // s[p]=';', s[p+1]=B/W, s[p+2]='[', s[p+3]=x, s[p+4]=y, s[p+5]=']'
+    c = cdv_at(s, p + 1)
+    color = 1
+    Wenn c == 87 dann
+        color = 2
+    Ende
+    x = cdv_at(s, p + 3)
+    y = cdv_at(s, p + 4)
+    // 小写字母 a..z = 0..25, A..Z = 26..51
+    xi = x - 97
+    Wenn xi < 0 dann
+        xi = x - 39
+    Ende
+    yi = y - 97
+    Wenn yi < 0 dann
+        yi = y - 39
+    Ende
+    // pass = "tt" 在 19 路
+    Wenn xi >= 19 dann
+        gebe_zurueck 0 - color
+    Ende
+    Wenn yi >= 19 dann
+        gebe_zurueck 0 - color
+    Ende
+    Wenn xi < 0 dann
+        gebe_zurueck 0 - color
+    Ende
+    Wenn yi < 0 dann
+        gebe_zurueck 0 - color
+    Ende
+    v = yi * 19 + xi
+    gebe_zurueck v * 3 + color - 1
+Ende
+
+// 在 [from, limit) 找 ";B[" / ";W["，返回位置或 -1
+Funktion feat_find_move(s, from, limit)
+    p = from
+    Solange p + 4 < limit
+        c0 = cdv_at(s, p)
+        c1 = cdv_at(s, p + 1)
+        c2 = cdv_at(s, p + 2)
+        Wenn c0 == 59 dann
+            Wenn c2 == 91 dann
+                Wenn c1 == 66 dann
+                    gebe_zurueck p
+                Ende
+                Wenn c1 == 87 dann
+                    gebe_zurueck p
+                Ende
+            Ende
+        Ende
+        p = p + 1
+    Ende
+    gebe_zurueck 0 - 1
+Ende
+
+// 落子并更新棋盘（含提子）。board: 361 int32。v 坐标, color 1/2。
+// vis1/vis2 为调用方提供的复用 visited 缓冲（各 361 int32），避免反复分配。
+// 返回提子数。简单规则：不处理自杀/打劫（试水版），提子按 4 邻接同色块无气。
+Funktion feat_play(board, v, color, vis1, vis2)
+    mem_w32(board, v, color)
+    opp = 3 - color
+    captured = 0
+    x = v % 19
+    y = v / 19
+    // 上
+    Wenn y > 0 dann
+        captured = captured + feat_capture_group(board, v - 19, opp, vis1, vis2)
+    Ende
+    // 下
+    Wenn y < 18 dann
+        captured = captured + feat_capture_group(board, v + 19, opp, vis1, vis2)
+    Ende
+    // 左
+    Wenn x > 0 dann
+        captured = captured + feat_capture_group(board, v - 1, opp, vis1, vis2)
+    Ende
+    // 右
+    Wenn x < 18 dann
+        captured = captured + feat_capture_group(board, v + 1, opp, vis1, vis2)
+    Ende
+    // 自杀判断：若自己无气则提掉（试水版容错）
+    Wenn feat_group_has_liberty(board, v, color, vis1) == 0 dann
+        captured = captured + feat_capture_group(board, v, color, vis1, vis2)
+    Ende
+    gebe_zurueck captured
+Ende
+
+// 提一组子（若该组无气）。用调用方 visited 标记。
+Funktion feat_capture_group(board, v, color, vis1, vis2)
+    Wenn v < 0 dann
+        gebe_zurueck 0
+    Ende
+    Wenn v >= 361 dann
+        gebe_zurueck 0
+    Ende
+    Wenn mem_r32(board, v) != color dann
+        gebe_zurueck 0
+    Ende
+    // 洪水填充找气
+    Wenn feat_group_has_liberty(board, v, color, vis1) == 1 dann
+        gebe_zurueck 0
+    Ende
+    // 无气，移除整组
+    n = feat_remove_group(board, v, color, vis2)
+    gebe_zurueck n
+Ende
+
+// 检查一组是否有气（visited 用调用方数组标记，递归 DFS）
+Funktion feat_group_has_liberty(board, v, color, vis)
+    i = 0
+    Solange i < 361
+        mem_w32(vis, i, 0)
+        i = i + 1
+    Ende
+    r = feat_dfs_liberty(board, v, color, vis)
+    gebe_zurueck r
+Ende
+
+Funktion feat_dfs_liberty(board, v, color, vis)
+    Wenn v < 0 dann
+        gebe_zurueck 0
+    Ende
+    Wenn v >= 361 dann
+        gebe_zurueck 0
+    Ende
+    Wenn mem_r32(vis, v) == 1 dann
+        gebe_zurueck 0
+    Ende
+    mem_w32(vis, v, 1)
+    c = mem_r32(board, v)
+    Wenn c == 0 dann
+        gebe_zurueck 1
+    Ende
+    Wenn c != color dann
+        gebe_zurueck 0
+    Ende
+    x = v % 19
+    y = v / 19
+    r = 0
+    Wenn y > 0 dann
+        Wenn feat_dfs_liberty(board, v - 19, color, vis) == 1 dann
+            r = 1
+        Ende
+    Ende
+    Wenn r == 0 dann
+        Wenn y < 18 dann
+            Wenn feat_dfs_liberty(board, v + 19, color, vis) == 1 dann
+                r = 1
+            Ende
+        Ende
+    Ende
+    Wenn r == 0 dann
+        Wenn x > 0 dann
+            Wenn feat_dfs_liberty(board, v - 1, color, vis) == 1 dann
+                r = 1
+            Ende
+        Ende
+    Ende
+    Wenn r == 0 dann
+        Wenn x < 18 dann
+            Wenn feat_dfs_liberty(board, v + 1, color, vis) == 1 dann
+                r = 1
+            Ende
+        Ende
+    Ende
+    gebe_zurueck r
+Ende
+
+// 移除一组，返回移除数。用调用方 visited 缓冲。
+Funktion feat_remove_group(board, v, color, vis)
+    i = 0
+    Solange i < 361
+        mem_w32(vis, i, 0)
+        i = i + 1
+    Ende
+    n = feat_rm_dfs(board, v, color, vis)
+    gebe_zurueck n
+Ende
+
+Funktion feat_rm_dfs(board, v, color, vis)
+    Wenn v < 0 dann
+        gebe_zurueck 0
+    Ende
+    Wenn v >= 361 dann
+        gebe_zurueck 0
+    Ende
+    Wenn mem_r32(vis, v) == 1 dann
+        gebe_zurueck 0
+    Ende
+    Wenn mem_r32(board, v) != color dann
+        gebe_zurueck 0
+    Ende
+    mem_w32(vis, v, 1)
+    mem_w32(board, v, 0)
+    n = 1
+    x = v % 19
+    y = v / 19
+    Wenn y > 0 dann
+        n = n + feat_rm_dfs(board, v - 19, color, vis)
+    Ende
+    Wenn y < 18 dann
+        n = n + feat_rm_dfs(board, v + 19, color, vis)
+    Ende
+    Wenn x > 0 dann
+        n = n + feat_rm_dfs(board, v - 1, color, vis)
+    Ende
+    Wenn x < 18 dann
+        n = n + feat_rm_dfs(board, v + 18, color, vis)
+    Ende
+    gebe_zurueck n
+Ende
+
+// 提取 11 通道空间特征到特征数组 feat[11*361]，feat 是 int32 数组（0/1）
+// board: 361 int32, last_v: 上一手坐标(0..360 或 -1), last_color: 1/2, ko_v: 劫点(-1 无)
+// cur: 当前玩家 1/2
+Funktion feat_extract(board, last_v, last_color, ko_v, cur, feat)
+    opp = 3 - cur
+    i = 0
+    Solange i < 361
+        c = mem_r32(board, i)
+        // ch0 当前玩家子
+        v = 0
+        Wenn c == cur dann
+            v = 1
+        Ende
+        mem_w32(feat, 0 * 361 + i, v)
+        // ch1 对手子
+        v = 0
+        Wenn c == opp dann
+            v = 1
+        Ende
+        mem_w32(feat, 1 * 361 + i, v)
+        // ch2 空点
+        v = 0
+        Wenn c == 0 dann
+            v = 1
+        Ende
+        mem_w32(feat, 2 * 361 + i, v)
+        // ch3 上一手当前玩家
+        v = 0
+        Wenn last_v == i dann
+            Wenn last_color == cur dann
+                v = 1
+            Ende
+        Ende
+        mem_w32(feat, 3 * 361 + i, v)
+        // ch4 上一手对手
+        v = 0
+        Wenn last_v == i dann
+            Wenn last_color == opp dann
+                v = 1
+            Ende
+        Ende
+        mem_w32(feat, 4 * 361 + i, v)
+        // ch5 劫点
+        v = 0
+        Wenn ko_v == i dann
+            v = 1
+        Ende
+        mem_w32(feat, 5 * 361 + i, v)
+        // ch6 禁入点（对手子则非空）
+        v = 0
+        Wenn c == opp dann
+            v = 1
+        Ende
+        mem_w32(feat, 6 * 361 + i, v)
+        i = i + 1
+    Ende
+    // ch9/ch10 气数近似：4 邻接空点数
+    i = 0
+    Solange i < 361
+        c = mem_r32(board, i)
+        x = i % 19
+        y = i / 19
+        lib = 0
+        Wenn y > 0 dann
+            Wenn mem_r32(board, i - 19) == 0 dann
+                lib = lib + 1
+            Ende
+        Ende
+        Wenn y < 18 dann
+            Wenn mem_r32(board, i + 19) == 0 dann
+                lib = lib + 1
+            Ende
+        Ende
+        Wenn x > 0 dann
+            Wenn mem_r32(board, i - 1) == 0 dann
+                lib = lib + 1
+            Ende
+        Ende
+        Wenn x < 18 dann
+            Wenn mem_r32(board, i + 1) == 0 dann
+                lib = lib + 1
+            Ende
+        Ende
+        v9 = 0
+        v10 = 0
+        Wenn c == cur dann
+            v9 = lib
+        Ende
+        Wenn c == opp dann
+            v10 = lib
+        Ende
+        mem_w32(feat, 9 * 361 + i, v9)
+        mem_w32(feat, 10 * 361 + i, v10)
+        i = i + 1
+    Ende
+    gebe_zurueck 0
+Ende

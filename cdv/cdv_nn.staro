@@ -1,0 +1,307 @@
+// ============================================================================
+//  Celestial Drift Vector :: cdv_nn.staro
+//  小型 MLP 训练核心（Q16.16 定点）。
+//  结构: input[N_IN] -> hidden[N_H] (tanh) -> policy[N_POL] + value[1]
+//  权重 W1[N_IN*N_H] b1[N_H]  W2[N_H*N_POL] b2[N_POL]  Wv[N_H] bv[1]
+//  损失 = policy 交叉熵 + 0.5 * value MSE。优化器 = SGD（可选 momentum）。
+//  全部内存用 mem_new/mem_w32/mem_r32，纯 .staro 造出，无 float。
+// ============================================================================
+
+// 初始化网络权重（Xavier 近似，seed 简单 LCG）
+// Xavier: 权重 ~ U(-sqrt(1/n_in), +sqrt(1/n_in))，定点幅度 = sqrt(65536^2 / n_in) 量级
+Funktion nn_init(W1, b1, W2, b2, Wv, bv, n_in, n_h, n_pol, seed)
+    s = seed
+    // sqrt(65536^2 / n_in) 定点。65536/sqrt(n_in)，约 1/sqrt(n_in) 幅度
+    amp = 65536 / nn_isqrt(n_in * 4)
+    Wenn amp < 16 dann
+        amp = 16
+    Ende
+    i = 0
+    Solange i < n_in * n_h
+        s = s * 1103515245 + 12345
+        r = (s / 65536) % 262144
+        r = r - 131072
+        v = r * amp / 131072
+        mem_w32(W1, i, v)
+        i = i + 1
+    Ende
+    i = 0
+    Solange i < n_h
+        mem_w32(b1, i, 0)
+        i = i + 1
+    Ende
+    amp2 = 65536 / nn_isqrt(n_h * 4)
+    Wenn amp2 < 16 dann
+        amp2 = 16
+    Ende
+    i = 0
+    Solange i < n_h * n_pol
+        s = s * 1103515245 + 12345
+        r = (s / 65536) % 262144
+        r = r - 131072
+        v = r * amp2 / 131072
+        mem_w32(W2, i, v)
+        i = i + 1
+    Ende
+    i = 0
+    Solange i < n_pol
+        mem_w32(b2, i, 0)
+        i = i + 1
+    Ende
+    i = 0
+    Solange i < n_h
+        s = s * 1103515245 + 12345
+        r = (s / 65536) % 262144
+        r = r - 131072
+        v = r * amp2 / 131072
+        mem_w32(Wv, i, v)
+        i = i + 1
+    Ende
+    mem_w32(bv, 0, 0)
+    gebe_zurueck s
+Ende
+
+// 整数平方根（二分），用于 Xavier 幅度
+Funktion nn_isqrt(n)
+    Wenn n <= 1 dann
+        gebe_zurueck n
+    Ende
+    lo = 1
+    hi = n / 2 + 1
+    Solange lo < hi
+        mid = (lo + hi + 1) / 2
+        Wenn mid <= n / mid dann
+            lo = mid
+        Sonst
+            hi = mid - 1
+        Ende
+    Ende
+    gebe_zurueck lo
+Ende
+
+// 前向: x[N_IN] -> hidden[N_H] -> logits[N_POL], value[1]
+// 输出也写 policy_prob 缓冲（softmax 后）
+Funktion nn_forward(x, W1, b1, W2, b2, Wv, bv, hidden, logits, prob, val, n_in, n_h, n_pol)
+    // h = tanh(W1 x + b1)
+    j = 0
+    Solange j < n_h
+        acc = mem_r32(b1, j)
+        i = 0
+        Solange i < n_in
+            acc = acc + fx_mul(mem_r32(W1, j * n_in + i), mem_r32(x, i))
+            i = i + 1
+        Ende
+        mem_w32(hidden, j, fx_tanh(acc))
+        j = j + 1
+    Ende
+    // logits = W2 h + b2
+    j = 0
+    Solange j < n_pol
+        acc = mem_r32(b2, j)
+        i = 0
+        Solange i < n_h
+            acc = acc + fx_mul(mem_r32(W2, j * n_h + i), mem_r32(hidden, i))
+            i = i + 1
+        Ende
+        mem_w32(logits, j, acc)
+        j = j + 1
+    Ende
+    // value = Wv h + bv
+    acc = mem_r32(bv, 0)
+    i = 0
+    Solange i < n_h
+        acc = acc + fx_mul(mem_r32(Wv, i), mem_r32(hidden, i))
+        i = i + 1
+    Ende
+    mem_w32(val, 0, fx_tanh(acc))
+    // softmax over logits -> prob
+    nn_softmax(logits, prob, n_pol)
+    gebe_zurueck 0
+Ende
+
+// softmax 定点（减最大值稳定）
+Funktion nn_softmax(logits, prob, n)
+    mx = 0 - 2147483647
+    i = 0
+    Solange i < n
+        v = mem_r32(logits, i)
+        Wenn v > mx dann
+            mx = v
+        Ende
+        i = i + 1
+    Ende
+    sum = 0
+    i = 0
+    Solange i < n
+        e = fx_exp(mem_r32(logits, i) - mx)
+        mem_w32(prob, i, e)
+        sum = sum + e
+        i = i + 1
+    Ende
+    Wenn sum == 0 dann
+        sum = 1
+    Ende
+    i = 0
+    Solange i < n
+        mem_w32(prob, i, fx_div(mem_r32(prob, i), sum))
+        i = i + 1
+    Ende
+    gebe_zurueck 0
+Ende
+
+// 交叉熵损失（对 target 类）+ 记录 softmax 输出
+Funktion nn_policy_loss(prob, target, n)
+    p = mem_r32(prob, target)
+    Wenn p < 1 dann
+        p = 1
+    Ende
+    l = fx_from_i(0) - fx_log(p)
+    gebe_zurueck l
+Ende
+
+// 定点 log（用 ln 近似，x 为定点正数）。用 atanh 级数: ln(x)=2*atanh((x-1)/(x+1))
+Funktion fx_log(x)
+    Wenn x <= 0 dann
+        gebe_zurueck 0 - 2147483647
+    Ende
+    Wenn x == 65536 dann
+        gebe_zurueck 0
+    Ende
+    // 归一化到 [0.5, 2] 再迭代
+    n = 0
+    Solange x > 131072
+        x = x / 2
+        n = n + 1
+    Ende
+    Solange x < 32768
+        x = x * 2
+        n = n - 1
+    Ende
+    // t = (x-1)/(x+1), ln(x)=2*(t + t^3/3 + t^5/5 + ...) 直到收敛
+    num = x - 65536
+    den = x + 65536
+    t = fx_div(num, den)
+    t2 = fx_mul(t, t)
+    term = t
+    sum = t
+    k = 1
+    Solange k < 40
+        term = fx_mul(term, t2)
+        d = k * 2 + 1
+        add = term / d
+        sum = sum + add
+        k = k + 1
+    Ende
+    l = sum + sum + n * 45426   // n * ln(2) 定点 = n * 45426 (0.6931*65536=45426)
+    gebe_zurueck l
+Ende
+
+// 反向传播 + SGD 更新（对单个样本）。
+// grad 缓冲: dW1[N_IN*N_H] db1[N_H] dW2[N_H*N_POL] db2[N_POL] dWv[N_H] dbv[1]
+// 返回 policy loss（定点）
+Funktion nn_train(x, target_pol, target_val, W1, b1, W2, b2, Wv, bv,
+                  hidden, logits, prob, val, dW1, db1, dW2, db2, dWv, dbv,
+                  n_in, n_h, n_pol, lr)
+    // 前向
+    nn_forward(x, W1, b1, W2, b2, Wv, bv, hidden, logits, prob, val, n_in, n_h, n_pol)
+    // policy 损失
+    loss = nn_policy_loss(prob, target_pol, n_pol)
+    // value 损失
+    tv = mem_r32(val, 0)
+    vdiff = fx_sub(fx_from_i(target_val), tv)
+    // ---- value 头反向 ----
+    // dv = (value - target)
+    dv = vdiff
+    // dWv[j] = dv * h[j], dbv = dv
+    j = 0
+    Solange j < n_h
+        mem_w32(dWv, j, fx_mul(dv, mem_r32(hidden, j)))
+        j = j + 1
+    Ende
+    mem_w32(dbv, 0, dv)
+    // ---- policy 头反向（交叉熵梯度 = prob - onehot）----
+    j = 0
+    Solange j < n_pol
+        g = mem_r32(prob, j)
+        Wenn j == target_pol dann
+            g = g - 65536
+        Ende
+        // dW2[j*n_h+i] = g * h[i]
+        i = 0
+        Solange i < n_h
+            mem_w32(dW2, j * n_h + i, fx_mul(g, mem_r32(hidden, i)))
+            i = i + 1
+        Ende
+        mem_w32(db2, j, g)
+        j = j + 1
+    Ende
+    // ---- hidden 反向 ----
+    // dh[j] = (1-h^2) * ( sum_pol W2[j][p]*g[p] + Wv[j]*dv )
+    j = 0
+    Solange j < n_h
+        acc = 0
+        p = 0
+        Solange p < n_pol
+            acc = acc + fx_mul(mem_r32(W2, p * n_h + j), mem_r32(prob, p))
+            p = p + 1
+        Ende
+        // 减去目标项
+        acc = acc - mem_r32(W2, target_pol * n_h + j)
+        acc = acc + fx_mul(mem_r32(Wv, j), dv)
+        h = mem_r32(hidden, j)
+        tanh_deriv = fx_sub(65536, fx_mul(h, h))
+        mem_w32(dW1, j, 0) // 占位，下面算
+        // 存 hidden 梯度到 dW1 的 b1 位置？不——单独用临时数组。
+        // 这里把 dh[j] 暂存到 db1[j]（复用），随后 dW1 与 db1 一起更新
+        mem_w32(db1, j, fx_mul(tanh_deriv, acc))
+        j = j + 1
+    Ende
+    // ---- W1 反向: dW1[j*n_in+i] = dh[j]*x[i] ----
+    j = 0
+    Solange j < n_h
+        dhj = mem_r32(db1, j)
+        i = 0
+        Solange i < n_in
+            mem_w32(dW1, j * n_in + i, fx_mul(dhj, mem_r32(x, i)))
+            i = i + 1
+        Ende
+        j = j + 1
+    Ende
+    // ---- SGD 更新 ----
+    // W1, b1
+    j = 0
+    Solange j < n_h
+        mem_w32(b1, j, mem_r32(b1, j) - fx_mul(lr, mem_r32(db1, j)))
+        i = 0
+        Solange i < n_in
+            w = mem_r32(W1, j * n_in + i)
+            g = mem_r32(dW1, j * n_in + i)
+            mem_w32(W1, j * n_in + i, w - fx_mul(lr, g))
+            i = i + 1
+        Ende
+        j = j + 1
+    Ende
+    // W2, b2
+    j = 0
+    Solange j < n_pol
+        mem_w32(b2, j, mem_r32(b2, j) - fx_mul(lr, mem_r32(db2, j)))
+        i = 0
+        Solange i < n_h
+            w = mem_r32(W2, j * n_h + i)
+            g = mem_r32(dW2, j * n_h + i)
+            mem_w32(W2, j * n_h + i, w - fx_mul(lr, g))
+            i = i + 1
+        Ende
+        j = j + 1
+    Ende
+    // Wv, bv
+    j = 0
+    Solange j < n_h
+        w = mem_r32(Wv, j)
+        g = mem_r32(dWv, j)
+        mem_w32(Wv, j, w - fx_mul(lr, g))
+        j = j + 1
+    Ende
+    mem_w32(bv, 0, mem_r32(bv, 0) - fx_mul(lr, mem_r32(dbv, 0)))
+    gebe_zurueck loss
+Ende

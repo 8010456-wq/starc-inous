@@ -1,0 +1,136 @@
+// ============================================================================
+//  StarU · nombre.staro —— 数值库
+//  ---------------------------------------------------------------------------
+//  StarU 的编译期**不预留任何浮点运算**：编译器里没有 SSE、没有 double。
+//  语言里的「小数」（décimal）是一种定点十进制类型：
+//
+//      值 1.0  =  1000000   （比例 1e-6）
+//      值 0.5  =   500000
+//      值 -2.25 = -2250000
+//
+//  加减法 = 整数加减（同比例），乘法与除法在这里实现：先乘后除比例，
+//  开方、正弦、余弦也全部用整数运算写出来（牛顿迭代 / 泰勒展开）。
+//  编译器只会为 `a * b`（两侧都是小数）生成一次对 S_dec_mul 的调用。
+// ============================================================================
+
+soit S_UN = 1.0
+soit S_PI = 3.141593            // π
+soit S_DEUX_PI = 6.283185
+soit S_DEMI_PI = 1.570796
+
+// 整数 → 小数
+fonction S_dec_de(i) : décimal
+  retourne i * 1000000
+fin
+
+// 小数 → 整数（截断）
+fonction S_dec_entier(x) : entier
+  retourne x / 1000000
+fin
+
+// 绝对值：返回「原始整数视图」（entier），库内部用它做量级判断，
+// 避免小数语义把比较两边又放大 1e6
+fonction S_dec_abs(x) : entier
+  si x < 0 alors
+    retourne 0 - x
+  fin
+  retourne x
+fin
+
+// 乘法： (a*b)/1e6，量级过大时先降精度避免溢出。
+// 带四舍五入（+半个除数），否则每次截断都会往同一侧累积误差。
+fonction S_dec_mul(a, b) : décimal
+  si S_dec_abs(a) > 3000000000 alors
+    retourne ((a / 1000) * (b / 1000)) / 1000
+  fin
+  si S_dec_abs(b) > 3000000000 alors
+    retourne ((a / 1000) * (b / 1000)) / 1000
+  fin
+  soit p = a * b
+  si p >= 0 alors
+    retourne (p + 500000) / 1000000
+  fin
+  retourne (p - 500000) / 1000000
+fin
+
+// 除法： (a*1e6)/b —— 被除数放大到 1e6 倍再除，结果自然落在 1e-6 刻度上
+// |a| <= 9e12 时不会溢出；超了就先降精度，避免 64 位溢出
+fonction S_dec_div(a, b) : décimal
+  si b == 0 alors
+    retourne 0
+  fin
+  si S_dec_abs(a) > 9000000000000 alors
+    retourne ((a / 1000) * 1000000) / (b / 1000)
+  fin
+  soit p = a * 1000000
+  soit d = S_dec_abs(b)
+  si p >= 0 alors
+    retourne (p + d / 2) / b
+  fin
+  retourne (p - d / 2) / b
+fin
+
+// 整数平方根（逐位法，64 位）
+fonction S_isqrt(n)
+  si n <= 0 alors
+    retourne 0
+  fin
+  soit r = 0
+  soit bit = 4611686018427387904
+  tantque bit > n faire
+    bit = bit / 4
+  fin
+  tantque bit != 0 faire
+    si n >= r + bit alors
+      n = n - r - bit
+      r = (r / 2) + bit
+    sinon
+      r = r / 2
+    fin
+    bit = bit / 4
+  fin
+  retourne r
+fin
+
+// 开方： sqrt(x/1e6)*1e6 = sqrt(x*1e6)
+fonction S_dec_sqrt(x) : décimal
+  si x <= 0 alors
+    retourne 0
+  fin
+  retourne S_isqrt(x * 1000000)
+fin
+
+// 正弦：规约到 [-π/2, π/2]，再泰勒展开到 x^11 项
+fonction S_dec_sin(x) : décimal
+  tantque x > S_PI faire
+    x = x - S_DEUX_PI
+  fin
+  tantque x < 0 - S_PI faire
+    x = x + S_DEUX_PI
+  fin
+  si x > S_DEMI_PI alors
+    x = S_PI - x
+  fin
+  si x < 0 - S_DEMI_PI alors
+    x = 0 - S_PI - x
+  fin
+  soit x2 = S_dec_mul(x, x)
+  soit s = x
+  soit t = x
+  t = 0 - S_dec_div(S_dec_mul(t, x2), 6000000)
+  s = s + t
+  t = 0 - S_dec_div(S_dec_mul(t, x2), 20000000)
+  s = s + t
+  t = 0 - S_dec_div(S_dec_mul(t, x2), 42000000)
+  s = s + t
+  t = 0 - S_dec_div(S_dec_mul(t, x2), 72000000)
+  s = s + t
+  t = 0 - S_dec_div(S_dec_mul(t, x2), 110000000)
+  s = s + t
+  retourne s
+fin
+
+// 余弦
+fonction S_dec_cos(x) : décimal
+  retourne S_dec_sin(x + S_DEMI_PI)
+fin

@@ -1,0 +1,207 @@
+// ============================================================================
+//  Celestial Drift Vector :: cdv_fx.staro
+//  Q16.16 定点数浮点运算库（StarC 内建无 float，本层在 .staro 内造出来）。
+//  定点表示: value = int32 / 65536。范围约 [-32768, 32767.999]，精度 1/65536。
+//  全部用整数乘除/取模/alloc/raw_setbyte/raw_byteat 组合实现，零外部调用。
+//  除法语义: StarC 除法向零截断，负数除法有 1 LSB 偏差，对训练可接受。
+// ============================================================================
+
+// 整数 -> 定点
+Funktion fx_from_i(n)
+    gebe_zurueck n * 65536
+Ende
+
+// 定点 -> 整数（向零截断）
+Funktion fx_to_i(v)
+    gebe_zurueck v / 65536
+Ende
+
+// 定点乘法: (a*b)/65536
+Funktion fx_mul(a, b)
+    gebe_zurueck (a * b) / 65536
+Ende
+
+// 定点除法: (a*65536)/b
+Funktion fx_div(a, b)
+    gebe_zurueck (a * 65536) / b
+Ende
+
+// 定点加法/减法即整数加减
+Funktion fx_add(a, b)
+    gebe_zurueck a + b
+Ende
+
+Funktion fx_sub(a, b)
+    gebe_zurueck a - b
+Ende
+
+// 绝对值
+Funktion fx_abs(v)
+    Wenn v < 0 dann
+        gebe_zurueck 0 - v
+    Ende
+    gebe_zurueck v
+Ende
+
+// 符号: 负=-1 零=0 正=1
+Funktion fx_sgn(v)
+    Wenn v < 0 dann
+        gebe_zurueck 0 - 1
+    Ende
+    Wenn v > 0 dann
+        gebe_zurueck 1
+    Ende
+    gebe_zurueck 0
+Ende
+
+// 定点平方
+Funktion fx_sq(v)
+    gebe_zurueck fx_mul(v, v)
+Ende
+
+// 查表 2^f, f 在 [0,65536) 即 [0,1)。16 段线性插值。
+// 节点: 2^(i/16), i=0..16
+Funktion fx_pow2_tab(i)
+    // 定点值 2^(i/16)*65536
+    // i=0:65536 1:68414 2:71416 3:74553 4:77833 5:81265 6:84858 7:88623
+    // i=8:92567 9:96701 10:101036 11:105583 12:110355 13:115362 14:120619 15:126139 16:131072
+    Wenn i == 0 dann gebe_zurueck 65536 Ende
+    Wenn i == 1 dann gebe_zurueck 68414 Ende
+    Wenn i == 2 dann gebe_zurueck 71416 Ende
+    Wenn i == 3 dann gebe_zurueck 74553 Ende
+    Wenn i == 4 dann gebe_zurueck 77833 Ende
+    Wenn i == 5 dann gebe_zurueck 81265 Ende
+    Wenn i == 6 dann gebe_zurueck 84858 Ende
+    Wenn i == 7 dann gebe_zurueck 88623 Ende
+    Wenn i == 8 dann gebe_zurueck 92567 Ende
+    Wenn i == 9 dann gebe_zurueck 96701 Ende
+    Wenn i == 10 dann gebe_zurueck 101036 Ende
+    Wenn i == 11 dann gebe_zurueck 105583 Ende
+    Wenn i == 12 dann gebe_zurueck 110355 Ende
+    Wenn i == 13 dann gebe_zurueck 115362 Ende
+    Wenn i == 14 dann gebe_zurueck 120619 Ende
+    Wenn i == 15 dann gebe_zurueck 126139 Ende
+    gebe_zurueck 131072
+Ende
+
+// 2^f, f 在 [0,65536)。f 是定点。
+Funktion fx_pow2_frac(f)
+    seg = f / 4096            // 0..15 段
+    rem = f - seg * 4096      // 段内偏移 [0,4096)
+    lo = fx_pow2_tab(seg)
+    hi = fx_pow2_tab(seg + 1)
+    // 线性插值: lo + (hi-lo)*rem/4096
+    diff = hi - lo
+    gebe_zurueck lo + diff * rem / 4096
+Ende
+
+// 2 的 n 次幂（n 为普通整数，正负均可）。用循环乘/除 2。
+Funktion fx_pow2_int(n)
+    v = 65536
+    i = 0
+    Solange i < n
+        v = v * 2
+        i = i + 1
+    Ende
+    i = 0
+    Solange i < 0 - n
+        v = v / 2
+        i = i + 1
+    Ende
+    gebe_zurueck v
+Ende
+
+// 定点 exp(x)。x 为定点。clamp 到 [-20, 20] 防止溢出。
+Funktion fx_exp(x)
+    Wenn x < -1310720 dann
+        gebe_zurueck 0
+    Ende
+    Wenn x > 1310720 dann
+        gebe_zurueck 2147483647
+    Ende
+    // y = x * log2(e) = x * 1.4426950408889634
+    y = fx_mul(x, 94548)   // 1.4426950408889634 * 65536 = 94548.0
+    // n = floor(y), f = y - n  in [0,1)
+    n = y / 65536
+    r = y - n * 65536
+    Wenn r < 0 dann
+        r = r + 65536
+        n = n - 1
+    Ende
+    p = fx_pow2_frac(r)
+    q = fx_pow2_int(n)
+    Wenn q == 0 dann
+        gebe_zurueck 0
+    Ende
+    // 防溢出: p*q/65536 可能超 int32，clamp
+    rv = p * q / 65536
+    Wenn rv > 2147000000 dann
+        gebe_zurueck 2147000000
+    Ende
+    gebe_zurueck rv
+Ende
+
+// 定点 sigmoid: 1/(1+e^-x)
+Funktion fx_sigmoid(x)
+    e = fx_exp(0 - x)
+    d = e + 65536
+    Wenn d == 0 dann
+        gebe_zurueck 65536
+    Ende
+    gebe_zurueck fx_div(65536, d)
+Ende
+
+// 定点 tanh: 2*sigmoid(2x)-1
+Funktion fx_tanh(x)
+    s = fx_sigmoid(x + x)
+    gebe_zurueck s + s - 65536
+Ende
+
+// 定点 relu
+Funktion fx_relu(x)
+    Wenn x < 0 dann
+        gebe_zurueck 0
+    Ende
+    gebe_zurueck x
+Ende
+
+// 定点 clamp
+Funktion fx_clamp(v, lo, hi)
+    Wenn v < lo dann
+        gebe_zurueck lo
+    Ende
+    Wenn v > hi dann
+        gebe_zurueck hi
+    Ende
+    gebe_zurueck v
+Ende
+
+// 定点平方误差
+Funktion fx_mse(a, b)
+    d = a - b
+    gebe_zurueck fx_mul(d, d)
+Ende
+
+// 定点 max
+Funktion fx_max(a, b)
+    Wenn a > b dann
+        gebe_zurueck a
+    Ende
+    gebe_zurueck b
+Ende
+
+// 定点 min
+Funktion fx_min(a, b)
+    Wenn a < b dann
+        gebe_zurueck a
+    Ende
+    gebe_zurueck b
+Ende
+
+// 定点求倒数: 1/x
+Funktion fx_recip(x)
+    Wenn x == 0 dann
+        gebe_zurueck 2147000000
+    Ende
+    gebe_zurueck fx_div(65536, x)
+Ende

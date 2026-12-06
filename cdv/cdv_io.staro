@@ -1,0 +1,97 @@
+// ============================================================================
+//  Celestial Drift Vector :: cdv_io.staro
+//  唯一持有外部调用声明的能力层。控制台输出 + 整文件读写。
+//  复用 inous/starshell/inuos/core.staro 的 WriteFile 输出写法、
+//  inous/starshell/inuos/file.staro 的 CreateFileA/ReadFile 读写写法。
+//  全部外部函数名集中在此一处声明，主程序与其他能力层均不接触。
+// ============================================================================
+
+linx-o kernel32 GetStdHandle WriteFile CreateFileA ReadFile GetFileSize CloseHandle
+
+Funktion cdv_stdout()
+    gebe_zurueck GetStdHandle(0 - 11)
+Ende
+
+Funktion cdv_puts(s)
+    WriteFile(cdv_stdout(), s + 8, cdv_len(s), 0, 0)
+    gebe_zurueck 0
+Ende
+
+Funktion cdv_nl()
+    b = alloc(1)
+    raw_setbyte(b, 0, 10)
+    WriteFile(cdv_stdout(), b, 1, 0, 0)
+    gebe_zurueck 0
+Ende
+
+Funktion cdv_puti(n)
+    cdv_puts(cdv_itoa(n))
+    gebe_zurueck 0
+Ende
+
+Funktion cdv_kv(k, v)
+    cdv_puts(k)
+    cdv_puts(cdv_itoa(v))
+    cdv_nl()
+    gebe_zurueck 0
+Ende
+
+Funktion cdv_kvs(k, v)
+    cdv_puts(k)
+    cdv_puts(v)
+    cdv_nl()
+    gebe_zurueck 0
+Ende
+
+// 读整个文件 -> StarC 字符串（失败返回 0）
+Funktion cdv_read(path)
+    h = CreateFileA(path + 8, 2147483648, 1, 0, 3, 128, 0)
+    Wenn h == 0 - 1 dann
+        gebe_zurueck 0
+    Ende
+    sz = GetFileSize(h, 0)
+    Wenn sz == 4294967295 dann
+        CloseHandle(h)
+        gebe_zurueck 0
+    Ende
+    buf = cdv_mk(sz)
+    nb = alloc(8)
+    ok = ReadFile(h, buf + 8, sz, nb, 0)
+    CloseHandle(h)
+    gebe_zurueck buf
+Ende
+
+// 写 StarC 字符串到文件（覆盖），返回写入字节数
+Funktion cdv_write(path, s)
+    h = CreateFileA(path + 8, 1073741824, 1, 0, 2, 128, 0)
+    Wenn h == 0 - 1 dann
+        gebe_zurueck 0
+    Ende
+    nb = alloc(8)
+    n = cdv_len(s)
+    ok = WriteFile(h, s + 8, n, nb, 0)
+    CloseHandle(h)
+    gebe_zurueck n
+Ende
+
+// 追加写
+Funktion cdv_append(path, s)
+    h = CreateFileA(path + 8, 1073741824, 1, 0, 4, 128, 0)
+    Wenn h == 0 - 1 dann
+        gebe_zurueck 0
+    Ende
+    nb = alloc(8)
+    n = cdv_len(s)
+    ok = WriteFile(h, s + 8, n, nb, 0)
+    CloseHandle(h)
+    gebe_zurueck n
+Ende
+
+Funktion cdv_exists(path)
+    h = CreateFileA(path + 8, 2147483648, 1, 0, 3, 128, 0)
+    Wenn h == 0 - 1 dann
+        gebe_zurueck 0
+    Ende
+    CloseHandle(h)
+    gebe_zurueck 1
+Ende

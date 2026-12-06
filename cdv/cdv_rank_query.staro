@@ -1,0 +1,133 @@
+// ============================================================================
+//  Celestial Drift Vector :: cdv_rank_query.staro
+//  za3k 2025 真实 SGF 段位排查能力层（零外部调用，复用 cdv_core.staro）
+//  采用区间扫描：在 [from, limit) 内查找，不为每一行分配子串，
+//  否则 151 万行会各分配一次缓冲，内存爆掉。
+//  段位格式来自 KataGo 作者 ogstosgf.py：Nd (dan) / Nk (kyu)。
+// ============================================================================
+
+// 在 [from, limit) 内找子串，返回下标
+Funktion qr_find_range(s, pat, from, limit)
+    m = cdv_len(pat)
+    i = from
+    Solange i + m <= limit
+        j = 0
+        Solange j < m
+            Wenn cdv_at(s, i + j) != cdv_at(pat, j) dann
+                j = m + 2
+            Ende
+            j = j + 1
+        Ende
+        Wenn j == m dann
+            gebe_zurueck i
+        Ende
+        i = i + 1
+    Ende
+    gebe_zurueck 0 - 1
+Ende
+
+// 找 "BR[" 之类 key，返回值起始下标
+Funktion qr_val_range(s, key, from, limit)
+    p = qr_find_range(s, key, from, limit)
+    Wenn p < 0 dann
+        gebe_zurueck 0 - 1
+    Ende
+    gebe_zurueck p + cdv_len(key)
+Ende
+
+// 段位 -> 整数：dan 返回 +N，kyu 返回 -N，缺失/异常返回 -999
+Funktion qr_rank_range(s, key, from, limit)
+    p = qr_val_range(s, key, from, limit)
+    Wenn p < 0 dann
+        gebe_zurueck 0 - 999
+    Ende
+    e = qr_find_range(s, "]", p, limit)
+    Wenn e < 0 dann
+        gebe_zurueck 0 - 999
+    Ende
+    Wenn e <= p dann
+        gebe_zurueck 0 - 999
+    Ende
+    n = cdv_int_at(s, p)
+    d = cdv_at(s, e - 1)
+    Wenn d == 100 dann
+        gebe_zurueck n
+    Ende
+    Wenn d == 112 dann
+        gebe_zurueck n
+    Ende
+    Wenn d == 107 dann
+        gebe_zurueck 0 - n
+    Ende
+    gebe_zurueck 0 - 999
+Ende
+
+// 棋盘尺寸 SZ[...]
+Funktion qr_size_range(s, from, limit)
+    p = qr_val_range(s, "SZ[", from, limit)
+    Wenn p < 0 dann
+        gebe_zurueck 0
+    Ende
+    gebe_zurueck cdv_int_at(s, p)
+Ende
+
+// 结果是否有效（RE[?] 视为无效）
+Funktion qr_result_range(s, from, limit)
+    p = qr_val_range(s, "RE[", from, limit)
+    Wenn p < 0 dann
+        gebe_zurueck 0
+    Ende
+    Wenn p < limit dann
+        Wenn cdv_at(s, p) == 63 dann
+            gebe_zurueck 0
+        Ende
+    Ende
+    gebe_zurueck 1
+Ende
+
+// 区间内是否含子串
+Funktion qr_has_range(s, sub, from, limit)
+    Wenn qr_find_range(s, sub, from, limit) >= 0 dann
+        gebe_zurueck 1
+    Ende
+    gebe_zurueck 0
+Ende
+
+// 3 位补零数字
+Funktion qr_pad3(n)
+    r = ""
+    Wenn n < 10 dann
+        r = "00"
+    Sonst
+        Wenn n < 100 dann
+            r = "0"
+        Ende
+    Ende
+    gebe_zurueck cdv_cat(r, cdv_itoa(n))
+Ende
+
+// 分片路径
+Funktion qr_part_path(n)
+    gebe_zurueck cdv_cat3("E:/cdv_data/sgf_parts/part_", qr_pad3(n), "")
+Ende
+
+// 以「X.XXXX 万」打印一个整数
+Funktion qr_wan(n)
+    q = n / 10000
+    r = n % 10000
+    cdv_puti(q)
+    cdv_puts(".")
+    Wenn r < 1000 dann
+        cdv_puts("0")
+    Ende
+    Wenn r < 100 dann
+        cdv_puts("0")
+    Ende
+    Wenn r < 10 dann
+        cdv_puts("0")
+    Ende
+    cdv_puti(r)
+    cdv_puts(" 万")
+    cdv_nl()
+    gebe_zurueck 0
+Ende
