@@ -523,7 +523,9 @@ func genCall(C *Codegen, n *Node) ValueType {
 	if idx < 0 {
 		// linx / Lux-* 导入的外部函数
 		for i := range C.linx {
-			if C.linx[i].fn == fn {
+			// 平台符号适配:源码用 POSIX 名(read/write/exit),Windows 下经 winFn 映射
+			// 到 msvcrt 下划线名(_read/_write/_exit)后与导入表匹配,实现跨平台同一源码。
+			if C.linx[i].fn == fn || (target == "windows" && C.linx[i].fn == winFn(fn)) {
 				asz := emitArgs(C, n)
 				e.callExt(C.linx[i].dll + "!" + C.linx[i].fn)
 				if fnReturnsDouble(C.linx[i].fn) {
@@ -798,6 +800,23 @@ func genStmt(C *Codegen, n *Node) {
 			C.retype(n.Name, ty)
 		}
 		e.st(S(slot), RAX)
+	case NAssignIdx:
+		// a[i] = v：地址 = arr + 8 + i*8
+		genExpr(C, n.B)        // RAX = 数组指针
+		e.subRI(RSP, 16)
+		e.st(MRA(RSP, 8), RAX) // 保存数组指针
+		genExpr(C, n.C)        // RAX = 下标
+		e.movRR(RCX, RAX)      // RCX = 下标
+		e.shlRI(RCX, 3)        // RCX = 下标*8
+		e.ld(RAX, MRA(RSP, 8)) // RAX = 数组
+		e.addRR(RAX, RCX)      // RAX = arr + idx*8
+		e.addRI(RAX, 8)        // RAX = 元素地址
+		e.st(MRA(RSP, 8), RAX)
+		genExpr(C, n.A)        // RAX = 值
+		e.movRR(RCX, RAX)      // RCX = 值
+		e.ld(RAX, MRA(RSP, 8)) // RAX = 地址
+		e.addRI(RSP, 16)
+		e.st(&Mem{Base: RAX}, RCX) // mov [rax], rcx
 	case NPrint: // Ausgeben
 		ty := genExpr(C, n.A)
 		e.movRR(RDI, RAX)
@@ -899,16 +918,20 @@ func prescanVars(n *Node, names *[]string) {
 	if n == nil {
 		return
 	}
-	if n.Kind == NAssign && n.Name != "" {
+	if (n.Kind == NAssign && n.Name != "") || (n.Kind == NAssignIdx && n.B != nil && n.B.Kind == NVar) {
+		nm := n.Name
+		if n.Kind == NAssignIdx {
+			nm = n.B.Name
+		}
 		found := false
-		for _, nm := range *names {
-			if nm == n.Name {
+		for _, x := range *names {
+			if x == nm {
 				found = true
 				break
 			}
 		}
 		if !found {
-			*names = append(*names, n.Name)
+			*names = append(*names, nm)
 		}
 	}
 	prescanVars(n.A, names)

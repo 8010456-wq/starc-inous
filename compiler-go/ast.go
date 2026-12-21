@@ -37,6 +37,7 @@ const (
 	NIndex
 	NArray
 	NExport
+	NAssignIdx
 )
 
 type Node struct {
@@ -310,18 +311,39 @@ func (P *Parser) stmt() *Node {
 		}
 		return n
 	}
-	// linx / Lux-o / Lux-u / Lux-r <导入说明> —— 统一导入机制
-	for _, kw := range []TokenKind{TkLinx, TkLuxO, TkLuxU, TkLuxR} {
+	// linx / Lux-o / Lux-u / Lux-r / Lux-a <导入说明> —— 统一导入机制
+	for _, kw := range []TokenKind{TkLinx, TkLuxO, TkLuxU, TkLuxR, TkLuxA} {
 		if P.accept(kw) {
 			n := nodeNew(NLinx, ln)
 			if P.cur.Kind == TkStr || P.cur.Kind == TkID {
 				n.Sval = P.cur.Sval
+				if kw == TkLuxA {
+					// lux-a：全平台通用导入，spec 为纯函数名，编译期解析到宿主运行时库
+					n.Sval = "lux-a:" + n.Sval
+				}
 				P.next()
 			} else {
 				failAt(P.cur, kwName(kw)+" 后面要跟导入说明（如 \"kernel32.dll!CreateFileA\"）")
 			}
 			return n
 		}
+	}
+	// 数组元素赋值: a[i] = v
+	if P.cur.Kind == TkID && P.peek().Kind == TkLbrack {
+		nm := P.cur.Sval
+		ln = P.cur.Line
+		P.next()
+		P.next()
+		idx := P.expr()
+		P.expect(TkRbrack, "]")
+		P.expect(TkAssign, "=")
+		n := nodeNew(NAssignIdx, ln)
+		v := nodeNew(NVar, ln)
+		v.Name = nm
+		n.B = v
+		n.C = idx
+		n.A = P.expr()
+		return n
 	}
 	// 赋值
 	if P.cur.Kind == TkID && P.peek().Kind == TkAssign {

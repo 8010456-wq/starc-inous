@@ -244,6 +244,14 @@ func (e *EmitCtx) addRI(r int, v int32) { e.aluRI(0, r, v) }
 func (e *EmitCtx) subRI(r int, v int32) { e.aluRI(5, r, v) }
 func (e *EmitCtx) cmpRI(r int, v int32) { e.aluRI(7, r, v) }
 
+// shl r64, imm8（C1 /4 ib）
+func (e *EmitCtx) shlRI(r int, v int32) {
+	e.rex(1, 0, 0, r)
+	e.b(0xC1)
+	e.b(byte(0xE0 | (r & 7)))
+	e.b(byte(v))
+}
+
 func (e *EmitCtx) aluRM(op byte, dst int, m *Mem) {
 	e.rex(1, dst, 0, m.Base)
 	e.b(op)

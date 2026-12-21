@@ -44,6 +44,7 @@ const (
 	TkLuxO
 	TkLuxU
 	TkLuxR
+	TkLuxA
 	TkParallel
 	TkExport
 	TkAssign
@@ -86,6 +87,7 @@ var tkNames = map[TokenKind]string{
 	TkWahr: "wahr", TkFalsch: "falsch", TkUnd: "und", TkOder: "oder",
 	TkNicht: "nicht", TkLinx: "linx",
 	TkLuxO: "Lux-o", TkLuxU: "Lux-u", TkLuxR: "Lux-r",
+	TkLuxA: "Lux-a",
 	TkParallel: "Parallel", TkExport: "export",
 	TkAssign: "=", TkPlus: "+", TkMinus: "-", TkStar: "*", TkSlash: "/",
 	TkPercent: "%", TkEq: "==", TkNe: "!=", TkLt: "<", TkGt: ">",
@@ -143,6 +145,10 @@ func lxKeyword(w string) TokenKind {
 		return TkLuxU
 	case "Lux-r":
 		return TkLuxR
+	case "Lux-m":
+		return TkLuxR
+	case "Lux-a":
+		return TkLuxA
 	case "Parallel":
 		return TkParallel
 	case "export":

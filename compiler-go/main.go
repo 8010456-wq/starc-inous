@@ -48,11 +48,14 @@ func deriveOutput(src, target string) string {
 	return base
 }
 
+// 目标平台(包级,供词法/代码生成的符号适配共享)
+var target string
+
 func main() {
 	var srcPaths []string
 	outPath := ""
 	verbose := false
-	target := ""
+	target = ""
 	dllMode := false
 	dllName := ""
 
@@ -237,12 +240,25 @@ func main() {
 		}
 		if n.Kind == NLinx && n.Sval != "" {
 			spec := n.Sval
-			sep := strings.IndexAny(spec, "!:!")
-			if sep >= 0 {
-				dll := normalizeLib(target, spec[:sep])
-				fn := spec[sep+1:]
+			if strings.HasPrefix(spec, "lux-a:") {
+				// lux-a：全平台通用导入 → 宿主运行时库
+				dll := luxLib(target)
+				fn := spec[6:]
+				// 平台符号适配:Windows(msvcrt)下 POSIX 名(无下划线)自动映射为 _ 前缀,
+				// 如 read→_read, write→_write, exit→_exit。跨平台源码可统一用 POSIX 名。
+				if target == "windows" {
+					fn = winFn(fn)
+				}
 				b.ImportAdd(b.Import(dll), fn)
 				C.linx = append(C.linx, CLinx{dll, fn})
+			} else {
+				sep := strings.IndexAny(spec, "!:!")
+				if sep >= 0 {
+					dll := normalizeLib(target, spec[:sep])
+					fn := spec[sep+1:]
+					b.ImportAdd(b.Import(dll), fn)
+					C.linx = append(C.linx, CLinx{dll, fn})
+				}
 			}
 		}
 		collect(n.A)
@@ -369,6 +385,45 @@ func main() {
 		fmt.Printf(".text       : %d 字节机器码\n", b.Secs[textSec].Body.Len())
 	}
 	fmt.Printf("编译成功 -> %s\n", outPath)
+}
+
+// lux-a 全平台通用导入所解析到的宿主 C 运行时库
+func luxLib(target string) string {
+	switch target {
+	case "windows":
+		return "msvcrt.dll"
+	case "linux":
+		return "libc.so.6"
+	case "mac":
+		return "libSystem.B.dylib"
+	}
+	return ""
+}
+
+// winFn:Windows(msvcrt)下 POSIX libc 名 → msvcrt 下划线名。
+// 无下划线的标准 C 名(malloc/memcmp/free 等)原样保留。
+func winFn(name string) string {
+	switch name {
+	case "read":
+		return "_read"
+	case "write":
+		return "_write"
+	case "exit":
+		return "_exit"
+	case "open":
+		return "_open"
+	case "close":
+		return "_close"
+	case "lseek":
+		return "_lseek"
+	case "fstat":
+		return "_fstat"
+	case "stat":
+		return "_stat64"
+	case "mmap":
+		return "_mmap64"
+	}
+	return name
 }
 
 func countImports(b *Builder) int {
