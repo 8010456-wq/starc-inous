@@ -1,0 +1,352 @@
+// ============================================================================
+//  sema.staro - 语义分析(扁平数组 AST,句柄模式)
+//  零内建:本文件不定义任何能力函数,只做符号表/未声明检查/参数匹配/main 存在性
+//  SM 句柄槽位存 parse 产出的 AST 数组指针与符号表指针,所有函数经 SM 访问
+// ============================================================================
+
+// ---- SM 句柄槽位 ----
+Funktion SM_NDK()     gebe_zurueck 0  Ende
+Funktion SM_NDL()     gebe_zurueck 1  Ende
+Funktion SM_NDNM()    gebe_zurueck 2  Ende
+Funktion SM_NDNML()   gebe_zurueck 3  Ende
+Funktion SM_NDIV()    gebe_zurueck 4  Ende
+Funktion SM_NDSV()    gebe_zurueck 5  Ende
+Funktion SM_NDSVL()   gebe_zurueck 6  Ende
+Funktion SM_NDA()     gebe_zurueck 7  Ende
+Funktion SM_NDB()     gebe_zurueck 8  Ende
+Funktion SM_NDC()     gebe_zurueck 9  Ende
+Funktion SM_NDD()    gebe_zurueck 10 Ende
+Funktion SM_NDLS()   gebe_zurueck 11 Ende
+Funktion SM_NDLL()   gebe_zurueck 12 Ende
+Funktion SM_LIST()   gebe_zurueck 13 Ende
+Funktion SM_SRC()    gebe_zurueck 14 Ende
+Funktion SM_SYMO()   gebe_zurueck 15 Ende
+Funktion SM_SYML()   gebe_zurueck 16 Ende
+Funktion SM_SYMK()   gebe_zurueck 17 Ende
+Funktion SM_SYMC()   gebe_zurueck 18 Ende
+Funktion SM_SYMN()   gebe_zurueck 19 Ende
+Funktion SM_PROG()   gebe_zurueck 20 Ende
+Funktion SM_ERR()    gebe_zurueck 21 Ende
+
+// ---- 符号 kind ----
+Funktion sm_kindDead() gebe_zurueck 0 Ende
+Funktion sm_kindFunc() gebe_zurueck 1 Ende
+Funktion sm_kindVar()  gebe_zurueck 2 Ende
+
+// ---- AST 节点 kind(与 parse.staro 一致) ----
+Funktion sm_ndProgram()   gebe_zurueck 0  Ende
+Funktion sm_ndFunc()      gebe_zurueck 1  Ende
+Funktion sm_ndBlock()     gebe_zurueck 2  Ende
+Funktion sm_ndAssign()    gebe_zurueck 3  Ende
+Funktion sm_ndPrint()     gebe_zurueck 4  Ende
+Funktion sm_ndReturn()    gebe_zurueck 5  Ende
+Funktion sm_ndIf()        gebe_zurueck 6  Ende
+Funktion sm_ndWhile()     gebe_zurueck 7  Ende
+Funktion sm_ndLinx()      gebe_zurueck 8  Ende
+Funktion sm_ndParallel()  gebe_zurueck 9  Ende
+Funktion sm_ndBin()       gebe_zurueck 10 Ende
+Funktion sm_ndUn()       gebe_zurueck 11 Ende
+Funktion sm_ndNum()      gebe_zurueck 12 Ende
+Funktion sm_ndStr()      gebe_zurueck 13 Ende
+Funktion sm_ndVar()      gebe_zurueck 14 Ende
+Funktion sm_ndCall()     gebe_zurueck 15 Ende
+Funktion sm_ndIndex()    gebe_zurueck 16 Ende
+Funktion sm_ndArray()    gebe_zurueck 17 Ende
+Funktion sm_ndExport()   gebe_zurueck 18 Ende
+Funktion sm_ndAssignIdx() gebe_zurueck 19 Ende
+
+// ---- 错误码 ----
+Funktion sm_eNone()      gebe_zurueck 0  Ende
+Funktion sm_eCall()      gebe_zurueck 1  Ende   // 调用未声明函数
+Funktion sm_eNotFun()    gebe_zurueck 2  Ende   // 当函数调用的是变量
+Funktion sm_eArity()    gebe_zurueck 3  Ende   // 参数个数不匹配
+Funktion sm_eExport()    gebe_zurueck 4  Ende   // 导出名非法
+Funktion sm_eNoMain()    gebe_zurueck 5  Ende   // 无 main
+Funktion sm_eList()      gebe_zurueck 6  Ende   // 链表为空
+Funktion sm_eDupVar()    gebe_zurueck 12 Ende   // 变量重复
+Funktion sm_eVarUsed()   gebe_zurueck 13 Ende   // 使用未声明变量
+Funktion sm_eVarIsFunc() gebe_zurueck 14 Ende   // 变量名与函数名冲突
+
+// ---- 初始化 ----
+Funktion sm_init(SM, ERR)
+    ERR[0] = 0
+    ERR[1] = sm_eNone()
+    gebe_zurueck 0
+Ende
+
+// ---- 名字比较:源内 (off1,len1) vs (off2,len2),内容在 +8 ----
+Funktion sm_cmp(SM, off1, len1, off2, len2)
+    SRC = SM[SM_SRC()]
+    Wenn len1 != len2
+        gebe_zurueck 0
+    Ende
+    Wenn len1 == 0
+        gebe_zurueck 1
+    Ende
+    Wenn memcmp(SRC + 8 + off1, SRC + 8 + off2, len1) == 0
+        gebe_zurueck 1
+    Ende
+    gebe_zurueck 0
+Ende
+
+// ---- 符号表:添加,返回下标 ----
+Funktion sm_add(SM, off, len, kind, cnt)
+    SYMN = SM[SM_SYMN()]
+    n = SYMN[0] + 1
+    SYMO = SM[SM_SYMO()]
+    SYMO[n] = off
+    SYML = SM[SM_SYML()]
+    SYML[n] = len
+    SYMK = SM[SM_SYMK()]
+    SYMK[n] = kind
+    SYMC = SM[SM_SYMC()]
+    SYMC[n] = cnt
+    SYMN[0] = n
+    gebe_zurueck n
+Ende
+
+// ---- 符号表:查找,返回下标(0=未找到) ----
+Funktion sm_find(SM, off, len)
+    SYMN = SM[SM_SYMN()]
+    i = 1
+    Solange i <= SYMN[0]
+        Wenn SM[SM_SYMK()][i] != sm_kindDead()
+            Wenn sm_cmp(SM, off, len, SM[SM_SYMO()][i], SM[SM_SYML()][i]) == 1
+                gebe_zurueck i
+            Ende
+        Ende
+        i = i + 1
+    Ende
+    gebe_zurueck 0
+Ende
+
+// ---- 清除当前作用域变量(kind=var 标为 dead) ----
+Funktion sm_clearVars(SM)
+    SYMN = SM[SM_SYMN()]
+    i = 1
+    Solange i <= SYMN[0]
+        Wenn SM[SM_SYMK()][i] == sm_kindVar()
+            SYMK2 = SM[SM_SYMK()]
+            SYMK2[i] = sm_kindDead()
+        Ende
+        i = i + 1
+    Ende
+    gebe_zurueck 0
+Ende
+
+// ---- 与常量名字比较(内容在 +8) ----
+Funktion sm_eqConst(SM, off, len, lit)
+    Wenn len != 4
+        gebe_zurueck 0
+    Ende
+    Wenn memcmp(SM[SM_SRC()] + 8 + off, lit + 8, 4) == 0
+        gebe_zurueck 1
+    Ende
+    gebe_zurueck 0
+Ende
+
+// ---- 递归检查节点:0=通过,1=失败 ----
+Funktion sm_check(SM, n)
+    Wenn n == 0
+        gebe_zurueck 0
+    Ende
+    NDK = SM[SM_NDK()]
+    NDL = SM[SM_NDL()]
+    NDNM = SM[SM_NDNM()]
+    NDNML = SM[SM_NDNML()]
+    NDA = SM[SM_NDA()]
+    NDB = SM[SM_NDB()]
+    NDC = SM[SM_NDC()]
+    NDD = SM[SM_NDD()]
+    NDLS = SM[SM_NDLS()]
+    NDLL = SM[SM_NDLL()]
+    LIST = SM[SM_LIST()]
+    ERR = SM[SM_ERR()]
+    // 结构完整性:列表长度>0 但无列表头才是损坏(无参调用/空块 NDLS==0 合法)
+    Wenn NDLS[n] == 0 und NDLL[n] > 0
+        ERR[0] = NDL[n]
+        ERR[1] = sm_eList()
+        gebe_zurueck 1
+    Ende
+    k = NDK[n]
+    Wenn k == sm_ndAssign()
+        i = sm_find(SM, NDNM[n], NDNML[n])
+        Wenn i == 0
+            sm_add(SM, NDNM[n], NDNML[n], sm_kindVar(), 0)
+        Sonst
+            Wenn SM[SM_SYMK()][i] == sm_kindFunc()
+                ERR[0] = NDL[n]
+                ERR[1] = sm_eVarIsFunc()
+                gebe_zurueck 1
+            Ende
+        Ende
+        gebe_zurueck 0
+    Ende
+    Wenn k == sm_ndAssignIdx()
+        v = NDB[n]
+        Wenn v != 0
+            off = NDNM[v]
+            ln = NDNML[v]
+            i = sm_find(SM, off, ln)
+            Wenn i == 0
+                ERR[0] = NDL[n]
+                ERR[1] = sm_eVarUsed()
+                gebe_zurueck 1
+            Ende
+        Ende
+        gebe_zurueck 0
+    Ende
+    Wenn k == sm_ndVar()
+        i = sm_find(SM, NDNM[n], NDNML[n])
+        Wenn i == 0
+            ERR[0] = NDL[n]
+            ERR[1] = sm_eVarUsed()
+            gebe_zurueck 1
+        Ende
+        Wenn SM[SM_SYMK()][i] == sm_kindFunc()
+            ERR[0] = NDL[n]
+            ERR[1] = sm_eVarIsFunc()
+            gebe_zurueck 1
+        Ende
+        gebe_zurueck 0
+    Ende
+    Wenn k == sm_ndCall()
+        i = sm_find(SM, NDNM[n], NDNML[n])
+        Wenn i == 0
+            ERR[0] = NDL[n]
+            ERR[1] = sm_eCall()
+            gebe_zurueck 1
+        Ende
+        Wenn SM[SM_SYMK()][i] == sm_kindVar()
+            ERR[0] = NDL[n]
+            ERR[1] = sm_eNotFun()
+            gebe_zurueck 1
+        Ende
+        Wenn NDLL[n] != SM[SM_SYMC()][i]
+            ERR[0] = NDL[n]
+            ERR[1] = sm_eArity()
+            gebe_zurueck 1
+        Ende
+        gebe_zurueck 0
+    Ende
+    Wenn k == sm_ndFunc()
+        sm_clearVars(SM)
+        i = 0
+        Solange i < NDLL[n]
+            po = LIST[NDLS[n] + i]
+            pl = LIST[NDLS[n] + i + 1]
+            j = sm_find(SM, po, pl)
+            Wenn j == 0
+                sm_add(SM, po, pl, sm_kindVar(), 0)
+            Sonst
+                Wenn SM[SM_SYMK()][j] == sm_kindFunc()
+                    ERR[0] = NDL[n]
+                    ERR[1] = sm_eDupVar()
+                    gebe_zurueck 1
+                Ende
+            Ende
+            i = i + 2
+        Ende
+        gebe_zurueck 0
+    Ende
+    Wenn k == sm_ndExport()
+        lit = SM[SM_SRC()] + 8 + SM[SM_NDSV()][n]
+        Wenn SM[SM_NDSVL()][n] == 0
+            ERR[0] = NDL[n]
+            ERR[1] = sm_eExport()
+            gebe_zurueck 1
+        Ende
+        gebe_zurueck 0
+    Ende
+    Wenn k == sm_ndPrint()
+        Wenn NDA[n] == 0
+            ERR[0] = NDL[n]
+            ERR[1] = sm_eList()
+            gebe_zurueck 1
+        Ende
+        gebe_zurueck 0
+    Ende
+    // 通用:递归子节点
+    Wenn NDA[n] != 0
+        Wenn sm_check(SM, NDA[n]) == 1
+            gebe_zurueck 1
+        Ende
+    Ende
+    Wenn NDB[n] != 0
+        Wenn sm_check(SM, NDB[n]) == 1
+            gebe_zurueck 1
+        Ende
+    Ende
+    Wenn NDC[n] != 0
+        Wenn sm_check(SM, NDC[n]) == 1
+            gebe_zurueck 1
+        Ende
+    Ende
+    Wenn NDD[n] != 0
+        Wenn sm_check(SM, NDD[n]) == 1
+            gebe_zurueck 1
+        Ende
+    Ende
+    i = 0
+    Solange i < NDLL[n]
+        Wenn sm_check(SM, LIST[NDLS[n] + i]) == 1
+            gebe_zurueck 1
+        Ende
+        i = i + 1
+    Ende
+    gebe_zurueck 0
+Ende
+
+// ---- 主入口:两遍检查,返回 0=通过 ----
+Funktion sm_program(SM)
+    PROG = SM[SM_PROG()]
+    NDK = SM[SM_NDK()]
+    NDNM = SM[SM_NDNM()]
+    NDNML = SM[SM_NDNML()]
+    NDLS = SM[SM_NDLS()]
+    NDLL = SM[SM_NDLL()]
+    LIST = SM[SM_LIST()]
+    ERR = SM[SM_ERR()]
+    SYMN = SM[SM_SYMN()]
+    // 第一遍:收集全部顶层函数(带参数个数)
+    i = 0
+    Solange i < NDLL[PROG]
+        node = LIST[NDLS[PROG] + i]
+        Wenn NDK[node] == sm_ndFunc()
+            j = sm_find(SM, NDNM[node], NDNML[node])
+            Wenn j == 0
+                sm_add(SM, NDNM[node], NDNML[node], sm_kindFunc(), NDLL[node] / 2)
+            Sonst
+                ERR[0] = SM[SM_NDL()][node]
+                ERR[1] = sm_eDupVar()
+                gebe_zurueck 1
+            Ende
+        Ende
+        i = i + 1
+    Ende
+    // main 存在性
+    hasmain = 0
+    i = 1
+    Solange i <= SYMN[0]
+        Wenn SM[SM_SYMK()][i] == sm_kindFunc()
+            Wenn sm_eqConst(SM, SM[SM_SYMO()][i], SM[SM_SYML()][i], "main") == 1
+                hasmain = 1
+            Ende
+        Ende
+        i = i + 1
+    Ende
+    Wenn hasmain == 0
+        ERR[0] = 1
+        ERR[1] = sm_eNoMain()
+        gebe_zurueck 1
+    Ende
+    // 第二遍:逐顶层节点递归检查
+    i = 0
+    Solange i < NDLL[PROG]
+        Wenn sm_check(SM, LIST[NDLS[PROG] + i]) == 1
+            gebe_zurueck 1
+        Ende
+        i = i + 1
+    Ende
+    gebe_zurueck 0
+Ende

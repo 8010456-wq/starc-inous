@@ -1,0 +1,453 @@
+// ============================================================================
+//  lex.staro —— StarC 自举编译器 · 词法分析器
+//  ----------------------------------------------------------------------------
+//  字节缓冲 = int64 数组,每元素打包 8 字节(小端)。
+//    读字节 i : (word[i/8] / 256^(i%8)) % 256
+//    写字节 i : word[i/8] += (v - cur) * 256^(i%8)
+//  名称/字符串一律存为【源缓冲内偏移 (off,len)】,用 memcmp(src+8+off, ...) 匹配。
+//  全部能力在本 .staro 内实现,零内建,IO 靠 lux-a 通用导入。
+//  注意:StarC 无 break/continue,全部控制流用标志位;逻辑运算符是 und/oder/nicht。
+// ============================================================================
+
+// ------------------------------------------------------------- 字节缓冲原语
+
+Funktion lx_pow256(k)
+    p = 1
+    i = 0
+    Solange i < k
+        p = p * 256
+        i = i + 1
+    Ende
+    gebe_zurueck p
+Ende
+
+// 向下取整改除法(StarC / 是向零截断,这里统一成 floor)
+Funktion lx_fdiv(x, p)
+    q = x / p
+    r = x % p
+    Wenn r < 0
+        q = q - 1
+    Ende
+    gebe_zurueck q
+Ende
+
+Funktion lx_bget(buf, i)
+    q = lx_fdiv(buf[i / 8], lx_pow256(i % 8))
+    r = q % 256
+    Wenn r < 0
+        r = r + 256
+    Ende
+    gebe_zurueck r
+Ende
+
+Funktion lx_bput(buf, i, v)
+    k = i / 8
+    p = lx_pow256(i % 8)
+    q = lx_fdiv(buf[k], p)
+    cur = q % 256
+    Wenn cur < 0
+        cur = cur + 256
+    Ende
+    buf[k] = buf[k] + (v - cur) * p
+    gebe_zurueck 0
+Ende
+
+// 小步逐字节分解(只用 256 小常量,避开大常量截断)
+Funktion lx_bput32(buf, i, v)
+    x = v
+    b0 = x % 256
+    Wenn b0 < 0
+        b0 = b0 + 256
+    Ende
+    x = (x - b0) / 256
+    b1 = x % 256
+    Wenn b1 < 0
+        b1 = b1 + 256
+    Ende
+    x = (x - b1) / 256
+    b2 = x % 256
+    Wenn b2 < 0
+        b2 = b2 + 256
+    Ende
+    x = (x - b2) / 256
+    b3 = x % 256
+    Wenn b3 < 0
+        b3 = b3 + 256
+    Ende
+    lx_bput(buf, i, b0)
+    lx_bput(buf, i + 1, b1)
+    lx_bput(buf, i + 2, b2)
+    lx_bput(buf, i + 3, b3)
+    gebe_zurueck 0
+Ende
+
+Funktion lx_bput64(buf, i, v)
+    x = v
+    j = 0
+    Solange j < 8
+        b = x % 256
+        Wenn b < 0
+            b = b + 256
+        Ende
+        lx_bput(buf, i + j, b)
+        x = (x - b) / 256
+        j = j + 1
+    Ende
+    gebe_zurueck 0
+Ende
+
+Funktion lx_bget32(buf, i)
+    a = lx_bget(buf, i)
+    b = lx_bget(buf, i + 1)
+    c = lx_bget(buf, i + 2)
+    d = lx_bget(buf, i + 3)
+    gebe_zurueck a + b * 256 + c * 65536 + d * 16777216
+Ende
+
+Funktion lx_bget64(buf, i)
+    a = lx_bget32(buf, i)
+    b = lx_bget32(buf, i + 4)
+    gebe_zurueck a + b * 4294967296
+Ende
+
+Funktion lx_bcopy(dst, dpos, src, spos, len)
+    i = 0
+    Solange i < len
+        lx_bput(dst, dpos + i, lx_bget(src, spos + i))
+        i = i + 1
+    Ende
+    gebe_zurueck 0
+Ende
+
+// ------------------------------------------------------------- token 种类
+
+Funktion lx_tkEOF()     gebe_zurueck 0  Ende
+Funktion lx_tkNum()     gebe_zurueck 1  Ende
+Funktion lx_tkStr()     gebe_zurueck 2  Ende
+Funktion lx_tkID()      gebe_zurueck 3  Ende
+Funktion lx_tkFunktion()
+    gebe_zurueck 4
+Ende
+Funktion lx_tkEnde()    gebe_zurueck 5  Ende
+Funktion lx_tkSolange() gebe_zurueck 6  Ende
+Funktion lx_tkWenn()    gebe_zurueck 7  Ende
+Funktion lx_tkDann()    gebe_zurueck 8  Ende
+Funktion lx_tkSonst()   gebe_zurueck 9  Ende
+Funktion lx_tkAusgeben()
+    gebe_zurueck 10
+Ende
+Funktion lx_tkZurueck() gebe_zurueck 11 Ende
+Funktion lx_tkWahr()    gebe_zurueck 12 Ende
+Funktion lx_tkFalsch()  gebe_zurueck 13 Ende
+Funktion lx_tkUnd()     gebe_zurueck 14 Ende
+Funktion lx_tkOder()    gebe_zurueck 15 Ende
+Funktion lx_tkNicht()   gebe_zurueck 16 Ende
+Funktion lx_tkLinx()    gebe_zurueck 17 Ende
+Funktion lx_tkLuxO()    gebe_zurueck 18 Ende
+Funktion lx_tkLuxU()    gebe_zurueck 19 Ende
+Funktion lx_tkLuxR()    gebe_zurueck 20 Ende
+Funktion lx_tkLuxA()    gebe_zurueck 21 Ende
+Funktion lx_tkParallel()
+    gebe_zurueck 22
+Ende
+Funktion lx_tkExport()  gebe_zurueck 23 Ende
+Funktion lx_tkAssign()  gebe_zurueck 24 Ende
+Funktion lx_tkPlus()    gebe_zurueck 25 Ende
+Funktion lx_tkMinus()   gebe_zurueck 26 Ende
+Funktion lx_tkStar()    gebe_zurueck 27 Ende
+Funktion lx_tkSlash()   gebe_zurueck 28 Ende
+Funktion lx_tkPercent() gebe_zurueck 29 Ende
+Funktion lx_tkEq()      gebe_zurueck 30 Ende
+Funktion lx_tkNe()      gebe_zurueck 31 Ende
+Funktion lx_tkLt()      gebe_zurueck 32 Ende
+Funktion lx_tkGt()      gebe_zurueck 33 Ende
+Funktion lx_tkLe()      gebe_zurueck 34 Ende
+Funktion lx_tkGe()      gebe_zurueck 35 Ende
+Funktion lx_tkLparen()  gebe_zurueck 36 Ende
+Funktion lx_tkRparen()  gebe_zurueck 37 Ende
+Funktion lx_tkLbrack()  gebe_zurueck 38 Ende
+Funktion lx_tkRbrack()  gebe_zurueck 39 Ende
+Funktion lx_tkLbrace()  gebe_zurueck 40 Ende
+Funktion lx_tkRbrace()  gebe_zurueck 41 Ende
+Funktion lx_tkComma()   gebe_zurueck 42 Ende
+Funktion lx_tkDot()     gebe_zurueck 43 Ende
+Funktion lx_tkSemi()    gebe_zurueck 44 Ende
+Funktion lx_tkError()   gebe_zurueck 45 Ende
+
+Funktion lx_init()
+    Lux-a "memcmp"
+    gebe_zurueck 0
+Ende
+
+Funktion lx_kw(src, off, len, kw, kwlen)
+    Wenn len == kwlen
+        Wenn memcmp(src + 8 + off, kw + 8, len) == 0
+            gebe_zurueck 1
+        Ende
+    Ende
+    gebe_zurueck 0
+Ende
+
+Funktion lx_keyword(src, off, len)
+    Wenn lx_kw(src, off, len, "Funktion", 8)      gebe_zurueck lx_tkFunktion() Ende
+    Wenn lx_kw(src, off, len, "Ende", 4)          gebe_zurueck lx_tkEnde()     Ende
+    Wenn lx_kw(src, off, len, "Solange", 7)       gebe_zurueck lx_tkSolange()  Ende
+    Wenn lx_kw(src, off, len, "Wenn", 4)          gebe_zurueck lx_tkWenn()     Ende
+    Wenn lx_kw(src, off, len, "dann", 4)          gebe_zurueck lx_tkDann()     Ende
+    Wenn lx_kw(src, off, len, "Sonst", 5)         gebe_zurueck lx_tkSonst()    Ende
+    Wenn lx_kw(src, off, len, "Ausgeben", 8)      gebe_zurueck lx_tkAusgeben() Ende
+    Wenn lx_kw(src, off, len, "gebe_zurueck", 12) gebe_zurueck lx_tkZurueck()  Ende
+    Wenn lx_kw(src, off, len, "wahr", 4)          gebe_zurueck lx_tkWahr()     Ende
+    Wenn lx_kw(src, off, len, "falsch", 6)        gebe_zurueck lx_tkFalsch()   Ende
+    Wenn lx_kw(src, off, len, "und", 3)           gebe_zurueck lx_tkUnd()      Ende
+    Wenn lx_kw(src, off, len, "oder", 4)          gebe_zurueck lx_tkOder()     Ende
+    Wenn lx_kw(src, off, len, "nicht", 5)         gebe_zurueck lx_tkNicht()    Ende
+    Wenn lx_kw(src, off, len, "linx", 4)          gebe_zurueck lx_tkLinx()     Ende
+    Wenn lx_kw(src, off, len, "Lux-o", 5)         gebe_zurueck lx_tkLuxO()     Ende
+    Wenn lx_kw(src, off, len, "Lux-u", 5)         gebe_zurueck lx_tkLuxU()     Ende
+    Wenn lx_kw(src, off, len, "Lux-r", 5)         gebe_zurueck lx_tkLuxR()     Ende
+    Wenn lx_kw(src, off, len, "Lux-a", 5)         gebe_zurueck lx_tkLuxA()     Ende
+    Wenn lx_kw(src, off, len, "Parallel", 8)      gebe_zurueck lx_tkParallel() Ende
+    Wenn lx_kw(src, off, len, "export", 6)        gebe_zurueck lx_tkExport()   Ende
+    gebe_zurueck 0
+Ende
+
+Funktion lx_digit(c)
+    Wenn c >= 48 und c <= 57
+        gebe_zurueck 1
+    Ende
+    gebe_zurueck 0
+Ende
+
+Funktion lx_alpha(c)
+    Wenn (c >= 97 und c <= 122) oder (c >= 65 und c <= 90) oder c == 95
+        gebe_zurueck 1
+    Ende
+    gebe_zurueck 0
+Ende
+
+Funktion lx_addtok(TK_K, TK_I, TK_O, TK_L, TK_LN, TK_C, k, ival, off, len, line, col)
+    n = TK_K[0] + 1
+    TK_K[0] = n
+    TK_I[0] = n
+    TK_O[0] = n
+    TK_L[0] = n
+    TK_LN[0] = n
+    TK_C[0] = n
+    TK_K[n] = k
+    TK_I[n] = ival
+    TK_O[n] = off
+    TK_L[n] = len
+    TK_LN[n] = line
+    TK_C[n] = col
+    gebe_zurueck n
+Ende
+
+// 词法扫描:src 为源字节缓冲,填充 token 数组(0 号槽为个数)
+Funktion lx_scan(src, srclen, TK_K, TK_I, TK_O, TK_L, TK_LN, TK_C)
+    TK_K[0] = 0
+    TK_I[0] = 0
+    TK_O[0] = 0
+    TK_L[0] = 0
+    TK_LN[0] = 0
+    TK_C[0] = 0
+    pos = 0
+    line = 1
+    col = 1
+    // 主循环(用标志位,防止跳过空白后 pos==srclen 时读越界)
+    go = 1
+    Solange go == 1
+        go = 0
+        // 跳过空白与注释(每次出 token 前都跳)
+        skip = 1
+        Solange skip == 1 und pos < srclen
+            skip = 0
+            c = lx_bget(src, pos)
+            Wenn c == 32 oder c == 9 oder c == 13 oder c == 10
+                Wenn c == 10
+                    line = line + 1
+                    col = 1
+                Sonst
+                    col = col + 1
+                Ende
+                pos = pos + 1
+                skip = 1
+            Sonst
+                Wenn c == 47 und pos + 1 < srclen und lx_bget(src, pos + 1) == 47
+                    Solange pos < srclen und lx_bget(src, pos) != 10
+                        pos = pos + 1
+                    Ende
+                    skip = 1
+                Sonst
+                    Wenn c == 35
+                        Solange pos < srclen und lx_bget(src, pos) != 10
+                            pos = pos + 1
+                        Ende
+                        skip = 1
+                    Ende
+                Ende
+            Ende
+        Ende
+        Wenn pos < srclen
+        c = lx_bget(src, pos)
+        stline = line
+        stcol = col
+        Wenn lx_digit(c)
+            v = 0
+            go = 1
+            Solange go == 1 und pos < srclen
+                cc = lx_bget(src, pos)
+                Wenn lx_digit(cc)
+                    v = v * 10 + cc - 48
+                    pos = pos + 1
+                    col = col + 1
+                Sonst
+                    go = 0
+                Ende
+            Ende
+            lx_addtok(TK_K, TK_I, TK_O, TK_L, TK_LN, TK_C, lx_tkNum(), v, 0, 0, stline, stcol)
+        Sonst
+            Wenn lx_alpha(c)
+                st = pos
+                go = 1
+                Solange go == 1 und pos < srclen
+                    cc = lx_bget(src, pos)
+                    Wenn lx_alpha(cc) oder lx_digit(cc) oder cc == 45
+                        pos = pos + 1
+                        col = col + 1
+                    Sonst
+                        go = 0
+                    Ende
+                Ende
+                ln = pos - st
+                k = lx_keyword(src, st, ln)
+                Wenn k == 0
+                    lx_addtok(TK_K, TK_I, TK_O, TK_L, TK_LN, TK_C, lx_tkID(), 0, st, ln, stline, stcol)
+                Sonst
+                    lx_addtok(TK_K, TK_I, TK_O, TK_L, TK_LN, TK_C, k, 0, st, ln, stline, stcol)
+                Ende
+            Sonst
+                Wenn c == 34
+                    // 字符串字面量(就地解转义写入 src,st 起)
+                    pos = pos + 1
+                    col = col + 1
+                    st = pos
+                    b = pos
+                    go = 1
+                    Solange go == 1 und pos < srclen
+                        ch = lx_bget(src, pos)
+                        Wenn ch == 34
+                            pos = pos + 1
+                            col = col + 1
+                            go = 0
+                        Sonst
+                            Wenn ch == 92
+                                e = lx_bget(src, pos + 1)
+                                Wenn e == 110
+                                    lx_bput(src, b, 10)
+                                    b = b + 1
+                                Sonst
+                                    Wenn e == 116
+                                        lx_bput(src, b, 9)
+                                        b = b + 1
+                                    Sonst
+                                        Wenn e == 114
+                                            lx_bput(src, b, 13)
+                                            b = b + 1
+                                        Sonst
+                                            Wenn e == 48
+                                                lx_bput(src, b, 0)
+                                                b = b + 1
+                                            Sonst
+                                                lx_bput(src, b, e)
+                                                b = b + 1
+                                            Ende
+                                        Ende
+                                    Ende
+                                Ende
+                                pos = pos + 2
+                                col = col + 2
+                            Sonst
+                                lx_bput(src, b, ch)
+                                b = b + 1
+                                pos = pos + 1
+                                col = col + 1
+                            Ende
+                        Ende
+                    Ende
+                    lx_addtok(TK_K, TK_I, TK_O, TK_L, TK_LN, TK_C, lx_tkStr(), 0, st, b - st, stline, stcol)
+                Sonst
+                    // 单/双字符运算符
+                    pos = pos + 1
+                    col = col + 1
+                    k = 45
+                    Wenn c == 61
+                        Wenn pos < srclen und lx_bget(src, pos) == 61
+                            pos = pos + 1
+                            col = col + 1
+                            k = lx_tkEq()
+                        Sonst
+                            k = lx_tkAssign()
+                        Ende
+                    Sonst
+                        Wenn c == 33
+                            Wenn pos < srclen und lx_bget(src, pos) == 61
+                                pos = pos + 1
+                                col = col + 1
+                                k = lx_tkNe()
+                            Sonst
+                                k = lx_tkNicht()
+                            Ende
+                        Sonst
+                            Wenn c == 60
+                                Wenn pos < srclen und lx_bget(src, pos) == 61
+                                    pos = pos + 1
+                                    col = col + 1
+                                    k = lx_tkLe()
+                                Sonst
+                                    Wenn pos < srclen und lx_bget(src, pos) == 62
+                                        pos = pos + 1
+                                        col = col + 1
+                                        k = lx_tkNe()
+                                    Sonst
+                                        k = lx_tkLt()
+                                    Ende
+                                Ende
+                            Sonst
+                                Wenn c == 62
+                                    Wenn pos < srclen und lx_bget(src, pos) == 61
+                                        pos = pos + 1
+                                        col = col + 1
+                                        k = lx_tkGe()
+                                    Sonst
+                                        k = lx_tkGt()
+                                    Ende
+                                Sonst
+                                    Wenn c == 43 k = lx_tkPlus() Ende
+                                    Wenn c == 45 k = lx_tkMinus() Ende
+                                    Wenn c == 42 k = lx_tkStar() Ende
+                                    Wenn c == 47 k = lx_tkSlash() Ende
+                                    Wenn c == 37 k = lx_tkPercent() Ende
+                                    Wenn c == 40 k = lx_tkLparen() Ende
+                                    Wenn c == 41 k = lx_tkRparen() Ende
+                                    Wenn c == 91 k = lx_tkLbrack() Ende
+                                    Wenn c == 93 k = lx_tkRbrack() Ende
+                                    Wenn c == 123 k = lx_tkLbrace() Ende
+                                    Wenn c == 125 k = lx_tkRbrace() Ende
+                                    Wenn c == 44 k = lx_tkComma() Ende
+                                    Wenn c == 46 k = lx_tkDot() Ende
+                                    Wenn c == 59 k = lx_tkSemi() Ende
+                                Ende
+                            Ende
+                        Ende
+                    Ende
+                    lx_addtok(TK_K, TK_I, TK_O, TK_L, TK_LN, TK_C, k, 0, 0, 0, stline, stcol)
+                Ende
+            Ende
+        Ende
+        go = 1
+        Ende
+    Ende
+    lx_addtok(TK_K, TK_I, TK_O, TK_L, TK_LN, TK_C, lx_tkEOF(), 0, 0, 0, line, col)
+    gebe_zurueck 0
+Ende

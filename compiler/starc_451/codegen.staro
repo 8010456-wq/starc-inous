@@ -1,0 +1,2337 @@
+// ============================================================================
+//  codegen.staro —— StarC 自举编译器 · 代码生成器
+//  ----------------------------------------------------------------------------
+//  后端:AST -> x86-64 机器码 -> PE32+/ELF64/Mach-O64 目标对象(三平台)
+//  ★ 零内建函数,零 Windows 依赖 ★
+//    机器码编码器 + 代码生成 + 容器写入全部在本文件内实现。
+//    产物内 rt 例程调用"宿主 C 运行时"(msvcrt/libc/libSystem)的
+//    write/exit/malloc 等,由 lux-a 全平台通用导入机制解析。
+//  ABI:windows -> rcx rdx r8 r9;linux/mac -> rdi rsi rdx rcx r8 r9
+//
+//  状态:EM[] = 标量(写偏移/计数/标签),H[] = 缓冲句柄(数组指针)。
+//    H 元素是"数组指针",函数内 h=H[k] 得到同一数组(引用)。
+//    H 布局(见 cg_init):
+//      em_buf(EM)=TXT .text字节  EM[EM_RDT()]=RDT .rodata  EM[EM_DAT()]=DAT .data
+//      EM[EM_LBO()]=LBO EM[EM_LBD()]=LBD   EM[EM_JFP()]=JFP EM[EM_JFL()]=JFL
+//      EM[EM_VO()]=VO EM[EM_VL()]=VL EM[EM_VS()]=VS EM[EM_VT()]=VT       变量表
+//      EM[EM_FO()]=FO EM[EM_FL()]=FL EM[EM_FLA()]=FLA EM[EM_FN()]=FN EM[EM_FD()]=FD  函数表
+//      EM[EM_IOFF()]=IOFF EM[EM_ILEN()]=ILEN                  导入表
+//      EM[EM_SRC()]=SRC                              源缓冲
+//      H[19..31]=ND_K..ND_LL EM[EM_LIST()]=LIST EM[EM_PARM()]=PARM
+//      EM[EM_SOFF()]=STR_OFF                          字符串池去重
+// ============================================================================
+
+// ------------------------------------------------------------ 寄存器常量
+Funktion rRAX() gebe_zurueck 0 Ende
+Funktion rRCX() gebe_zurueck 1 Ende
+Funktion rRDX() gebe_zurueck 2 Ende
+Funktion rRBX() gebe_zurueck 3 Ende
+Funktion rRSP() gebe_zurueck 4 Ende
+Funktion rRBP() gebe_zurueck 5 Ende
+Funktion rRSI() gebe_zurueck 6 Ende
+Funktion rRDI() gebe_zurueck 7 Ende
+Funktion rR8()  gebe_zurueck 8 Ende
+Funktion rR9()  gebe_zurueck 9 Ende
+
+// ------------------------------------------------------------ 条件码
+Funktion ccE()  gebe_zurueck 4  Ende
+Funktion ccNE() gebe_zurueck 5  Ende
+Funktion ccB()  gebe_zurueck 2  Ende
+Funktion ccAE() gebe_zurueck 3  Ende
+Funktion ccL()  gebe_zurueck 12 Ende
+Funktion ccGE() gebe_zurueck 13 Ende
+Funktion ccLE() gebe_zurueck 14 Ende
+Funktion ccG()  gebe_zurueck 15 Ende
+
+// ------------------------------------------------------------ 语义算子码
+Funktion opAdd()  gebe_zurueck 1  Ende
+Funktion opSub()  gebe_zurueck 2  Ende
+Funktion opMul()  gebe_zurueck 3  Ende
+Funktion opDiv()  gebe_zurueck 4  Ende
+Funktion opMod()  gebe_zurueck 5  Ende
+Funktion opEq()   gebe_zurueck 6  Ende
+Funktion opNe()   gebe_zurueck 7  Ende
+Funktion opLt()   gebe_zurueck 8  Ende
+Funktion opGt()   gebe_zurueck 9  Ende
+Funktion opLe()   gebe_zurueck 10 Ende
+Funktion opGe()   gebe_zurueck 11 Ende
+Funktion opUnd()  gebe_zurueck 12 Ende
+Funktion opOder() gebe_zurueck 13 Ende
+// 一元:2=负 14=非
+
+// ------------------------------------------------------------ 节点种类
+Funktion nd_Program()   gebe_zurueck 0  Ende
+Funktion nd_Func()      gebe_zurueck 1  Ende
+Funktion nd_Block()     gebe_zurueck 2  Ende
+Funktion nd_Assign()    gebe_zurueck 3  Ende
+Funktion nd_Print()     gebe_zurueck 4  Ende
+Funktion nd_Return()    gebe_zurueck 5  Ende
+Funktion nd_If()        gebe_zurueck 6  Ende
+Funktion nd_While()     gebe_zurueck 7  Ende
+Funktion nd_Linx()      gebe_zurueck 8  Ende
+Funktion nd_Parallel()  gebe_zurueck 9  Ende
+Funktion nd_Bin()       gebe_zurueck 10 Ende
+Funktion nd_Un()        gebe_zurueck 11 Ende
+Funktion nd_Num()       gebe_zurueck 12 Ende
+Funktion nd_Str()       gebe_zurueck 13 Ende
+Funktion nd_Var()       gebe_zurueck 14 Ende
+Funktion nd_Call()      gebe_zurueck 15 Ende
+Funktion nd_Index()     gebe_zurueck 16 Ende
+Funktion nd_Array()     gebe_zurueck 17 Ende
+Funktion nd_Export()    gebe_zurueck 18 Ende
+Funktion nd_AssignIdx() gebe_zurueck 19 Ende
+
+// ------------------------------------------------------------ 类型
+Funktion tyInt() gebe_zurueck 0 Ende
+Funktion tyStr() gebe_zurueck 1 Ende
+Funktion tyArr() gebe_zurueck 2 Ende
+
+// ------------------------------------------------------------ 目标平台
+Funktion tgtWin()   gebe_zurueck 0 Ende
+Funktion tgtLinux() gebe_zurueck 1 Ende
+Funktion tgtMac()   gebe_zurueck 2 Ende
+
+// ------------------------------------------------------------ EM 状态槽位
+Funktion EM_POS()    gebe_zurueck 0  Ende   // 当前写字节偏移
+Funktion EM_TGT()    gebe_zurueck 1  Ende   // 目标平台
+Funktion EM_SEC()    gebe_zurueck 2  Ende   // 当前段(0/1/2)
+Funktion EM_CUR()    gebe_zurueck 3  Ende   // 当前段缓冲指针
+Funktion EM_LABN()   gebe_zurueck 4  Ende   // 标签数
+Funktion EM_JFN()    gebe_zurueck 5  Ende   // 跳转回填数
+Funktion EM_VARN()   gebe_zurueck 6  Ende   // 变量数
+Funktion EM_FUNN()   gebe_zurueck 7  Ende   // 函数数
+Funktion EM_IMPN()   gebe_zurueck 8  Ende   // 导入数
+Funktion EM_IDLL()   gebe_zurueck 273 Ende   // 每条导入所属 DLL(0=msvcrt 1=ws2_32)
+Funktion EM_STRO()   gebe_zurueck 9  Ende   // 字符串池偏移
+Funktion EM_ERR()    gebe_zurueck 10 Ende   // 错误标志
+Funktion EM_ERRL()   gebe_zurueck 11 Ende   // 错误行
+Funktion EM_MAIN()   gebe_zurueck 12 Ende   // main 标签
+Funktion EM_ENTRY()  gebe_zurueck 13 Ende   // 入口偏移
+Funktion EM_NPARAM() gebe_zurueck 14 Ende   // 当前函数参数数
+Funktion EM_FRAME()  gebe_zurueck 15 Ende   // 当前栈帧大小
+Funktion EM_SSIZE()  gebe_zurueck 16 Ende   // 调用临时栈大小
+Funktion EM_FXN()    gebe_zurueck 17 Ende   // callExt 回填数
+Funktion EM_POOL()   gebe_zurueck 18 Ende   // .rodata 池写偏移
+
+// ------------------------------------------------------------ 缓冲句柄槽(存 EM 数组)
+Funktion EM_TXT()    gebe_zurueck 200 Ende   // .text 字节缓冲
+Funktion EM_RDT()    gebe_zurueck 201 Ende   // .rodata
+Funktion EM_DAT()    gebe_zurueck 202 Ende   // .data
+Funktion EM_LBO()    gebe_zurueck 203 Ende   // 标签偏移
+Funktion EM_LBD()    gebe_zurueck 204 Ende   // 标签定义
+Funktion EM_JFP()    gebe_zurueck 205 Ende   // 跳转回填位置
+Funktion EM_JFL()    gebe_zurueck 206 Ende   // 跳转回填标签
+Funktion EM_VO()     gebe_zurueck 207 Ende   // 变量名 off
+Funktion EM_VL()     gebe_zurueck 208 Ende   // 变量名 len
+Funktion EM_VS()     gebe_zurueck 209 Ende   // 变量槽位
+Funktion EM_VT()     gebe_zurueck 210 Ende   // 变量类型
+Funktion EM_FO()     gebe_zurueck 211 Ende   // 函数名 off
+Funktion EM_FL()     gebe_zurueck 212 Ende   // 函数名 len
+Funktion EM_FLA()    gebe_zurueck 213 Ende   // 函数标签
+Funktion EM_FN()     gebe_zurueck 214 Ende   // 函数参数数
+Funktion EM_FD()     gebe_zurueck 215 Ende   // 函数体节点
+Funktion EM_IOFF()   gebe_zurueck 216 Ende   // 导入名 off
+Funktion EM_ILEN()   gebe_zurueck 217 Ende   // 导入名 len
+Funktion EM_SRC()    gebe_zurueck 218 Ende   // 源缓冲
+Funktion EM_NDK()    gebe_zurueck 219 Ende
+Funktion EM_NDL()    gebe_zurueck 220 Ende
+Funktion EM_NDNM()   gebe_zurueck 221 Ende
+Funktion EM_NDNML()  gebe_zurueck 222 Ende
+Funktion EM_NDIV()   gebe_zurueck 223 Ende
+Funktion EM_NDSV()   gebe_zurueck 224 Ende
+Funktion EM_NDSVL()  gebe_zurueck 225 Ende
+Funktion EM_NDA()    gebe_zurueck 226 Ende
+Funktion EM_NDB()    gebe_zurueck 227 Ende
+Funktion EM_NDC()    gebe_zurueck 228 Ende
+Funktion EM_NDD()    gebe_zurueck 229 Ende
+Funktion EM_NDLS()   gebe_zurueck 230 Ende
+Funktion EM_NDLL()   gebe_zurueck 231 Ende
+Funktion EM_LIST()   gebe_zurueck 232 Ende   // AST 子节点链表
+Funktion EM_PARM()   gebe_zurueck 233 Ende   // 函数参数名列表
+Funktion EM_SOFF()   gebe_zurueck 234 Ende   // 字符串池去重表
+Funktion EM_FXOFF()  gebe_zurueck 235 Ende   // callExt 回填位置
+Funktion EM_FXIMP()  gebe_zurueck 236 Ende   // callExt 导入下标
+Funktion EM_ICONST() gebe_zurueck 237 Ende   // rt 符号常量缓冲
+Funktion EM_OUT()    gebe_zurueck 238 Ende   // 产物输出缓冲
+Funktion EM_CRTOFF() gebe_zurueck 239 Ende   // crt 库名标记(常量缓冲,负)
+Funktion EM_CRTLEN() gebe_zurueck 240 Ende   // crt 库名长度
+Funktion EM_PCNT()    gebe_zurueck 251 Ende   // prescan 计数(1 元素数组)
+Funktion EM_PNO()     gebe_zurueck 252 Ende   // prescan 名字 off 收集
+Funktion EM_PNL()     gebe_zurueck 253 Ende   // prescan 名字 len 收集
+Funktion EM_RIPN()    gebe_zurueck 254 Ende   // rip fix 计数
+Funktion EM_RIPO()    gebe_zurueck 255 Ende   // rip fix 位置
+Funktion EM_RIPS()    gebe_zurueck 256 Ende   // rip fix 目标段
+Funktion EM_RIPOFF()  gebe_zurueck 257 Ende   // rip fix 目标偏移
+Funktion EM_CURFUN()  gebe_zurueck 258 Ende   // 当前发射函数下标
+Funktion EM_IMPDLL()  gebe_zurueck 259 Ende   // 导入所属库(0=crt 库,1=其他)
+Funktion EM_NDPROG()  gebe_zurueck 260 Ende   // 程序节点
+Funktion EM_TEXTLEN() gebe_zurueck 261 Ende   // .text 长度
+Funktion EM_RDTLEN()  gebe_zurueck 262 Ende   // .rodata 长度
+Funktion EM_DATLEN()  gebe_zurueck 263 Ende   // .data 长度
+Funktion EM_OUTPOS()  gebe_zurueck 264 Ende   // 产物写偏移
+Funktion EM_RVATXT()  gebe_zurueck 265 Ende   // .text RVA
+Funktion EM_RVARD()   gebe_zurueck 266 Ende   // .rodata RVA
+Funktion EM_RVADT()   gebe_zurueck 267 Ende   // .data RVA
+Funktion EM_RVAIDT()  gebe_zurueck 268 Ende   // .idata RVA
+Funktion EM_IATRVA()  gebe_zurueck 269 Ende   // IAT RVA
+Funktion EM_HDRLEN()  gebe_zurueck 270 Ende   // 头部文件长度
+
+// 当前发射缓冲(按段切换)
+Funktion em_buf(EM)
+    gebe_zurueck EM[EM_CUR()]
+Ende
+
+// 标签/回填/符号表缓冲句柄在 H 数组
+// em_buf(EM)=TXT EM[EM_RDT()]=RDT EM[EM_DAT()]=DAT EM[EM_LBO()]=LBO EM[EM_LBD()]=LBD EM[EM_JFP()]=JFP EM[EM_JFL()]=JFL
+// H[7..10]=VO/VL/VS/VT  H[11..15]=FO/FL/FLA/FN/FD
+// EM[EM_IOFF()]=IOFF EM[EM_ILEN()]=ILEN EM[EM_SRC()]=SRC
+// H[19..31]=ND_K..ND_LL EM[EM_LIST()]=LIST EM[EM_PARM()]=PARM EM[EM_SOFF()]=STR_OFF
+
+// ------------------------------------------------------------ 段访问
+// 切换当前段:sec 0=text 1=rdata 2=data
+Funktion em_sec(EM, sec)
+    EM[EM_SEC()] = sec
+    Wenn sec == 0
+        EM[EM_CUR()] = EM[EM_TXT()]
+    Sonst
+        Wenn sec == 1
+            EM[EM_CUR()] = EM[EM_RDT()]
+        Sonst
+            EM[EM_CUR()] = EM[EM_DAT()]
+        Ende
+    Ende
+    EM[EM_POS()] = 0
+    gebe_zurueck 0
+Ende
+
+// 恢复当前段缓冲到 H 槽(切段后数据仍在)
+Funktion em_cur(EM)
+    EM[EM_CUR()] = EM[EM_CUR()]
+    gebe_zurueck EM[EM_CUR()]
+Ende
+
+// ------------------------------------------------------------ 字节发射
+Funktion em_b(EM, v)
+    lx_bput(em_buf(EM), EM[EM_POS()], v)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    gebe_zurueck 0
+Ende
+
+Funktion em_d(EM, v)
+    x = v
+    b0 = x % 256
+    Wenn b0 < 0
+        b0 = b0 + 256
+    Ende
+    x = (x - b0) / 256
+    b1 = x % 256
+    Wenn b1 < 0
+        b1 = b1 + 256
+    Ende
+    x = (x - b1) / 256
+    b2 = x % 256
+    Wenn b2 < 0
+        b2 = b2 + 256
+    Ende
+    x = (x - b2) / 256
+    b3 = x % 256
+    Wenn b3 < 0
+        b3 = b3 + 256
+    Ende
+    lx_bput(em_buf(EM), EM[EM_POS()], b0)
+    lx_bput(em_buf(EM), EM[EM_POS()] + 1, b1)
+    lx_bput(em_buf(EM), EM[EM_POS()] + 2, b2)
+    lx_bput(em_buf(EM), EM[EM_POS()] + 3, b3)
+    EM[EM_POS()] = EM[EM_POS()] + 4
+    gebe_zurueck 0
+Ende
+
+Funktion em_q(EM, v)
+    lx_bput32(em_buf(EM), EM[EM_POS()], v % 4294967296)
+    lx_bput32(em_buf(EM), EM[EM_POS()] + 4, (v / 4294967296) % 4294967296)
+    EM[EM_POS()] = EM[EM_POS()] + 8
+    gebe_zurueck 0
+Ende
+
+// 写 REX 前缀(w=1 时 64 位)
+Funktion em_rex(EM, w, reg, index, base)
+    r = 64
+    Wenn w != 0 r = r + 8 Ende
+    Wenn reg >= 8 r = r + 4 Ende
+    Wenn index >= 8 r = r + 2 Ende
+    Wenn base >= 8 r = r + 1 Ende
+    Wenn r != 64
+        lx_bput(em_buf(EM), EM[EM_POS()], r)
+        EM[EM_POS()] = EM[EM_POS()] + 1
+    Ende
+    gebe_zurueck 0
+Ende
+
+// modrm + sib + disp32。base<0 -> [rip+disp32]
+Funktion em_modrm(EM, reg, base, disp)
+    Wenn base < 0
+        lx_bput(em_buf(EM), EM[EM_POS()], (reg % 8) * 8 + 5)
+        EM[EM_POS()] = EM[EM_POS()] + 1
+        em_d(EM, disp)
+    Sonst
+        rm = base % 8
+        lx_bput(em_buf(EM), EM[EM_POS()], 128 + (reg % 8) * 8 + rm)
+        EM[EM_POS()] = EM[EM_POS()] + 1
+        Wenn rm == 4
+            lx_bput(em_buf(EM), EM[EM_POS()], 36)
+            EM[EM_POS()] = EM[EM_POS()] + 1
+        Ende
+        em_d(EM, disp)
+    Ende
+    gebe_zurueck 0
+Ende
+
+// ------------------------------------------------------------ 基础指令
+Funktion em_push(EM, r)
+    em_rex(EM, 0, 0, 0, r)
+    lx_bput(em_buf(EM), EM[EM_POS()], 80 + r % 8)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    gebe_zurueck 0
+Ende
+
+Funktion em_pop(EM, r)
+    em_rex(EM, 0, 0, 0, r)
+    lx_bput(em_buf(EM), EM[EM_POS()], 88 + r % 8)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    gebe_zurueck 0
+Ende
+
+Funktion em_ret(EM)
+    lx_bput(em_buf(EM), EM[EM_POS()], 195)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    gebe_zurueck 0
+Ende
+
+Funktion em_cqo(EM)
+    lx_bput(em_buf(EM), EM[EM_POS()], 72)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    lx_bput(em_buf(EM), EM[EM_POS()], 153)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    gebe_zurueck 0
+Ende
+
+Funktion em_leave(EM)
+    lx_bput(em_buf(EM), EM[EM_POS()], 201)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    gebe_zurueck 0
+Ende
+
+// mov r/m64, r64  89 /r
+Funktion em_movRR(EM, d, s)
+    em_rex(EM, 1, s, 0, d)
+    lx_bput(em_buf(EM), EM[EM_POS()], 137)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    lx_bput(em_buf(EM), EM[EM_POS()], 192 + (s % 8) * 8 + d % 8)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    gebe_zurueck 0
+Ende
+
+// movabs r64, imm64  B8+rd
+Funktion em_movRI(EM, r, v)
+    em_rex(EM, 1, 0, 0, r)
+    lx_bput(em_buf(EM), EM[EM_POS()], 184 + r % 8)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    em_q(EM, v)
+    gebe_zurueck 0
+Ende
+
+// mov r64, imm32(符号扩展)  C7 /0
+Funktion em_movRI32(EM, r, v)
+    em_rex(EM, 1, 0, 0, r)
+    lx_bput(em_buf(EM), EM[EM_POS()], 199)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    lx_bput(em_buf(EM), EM[EM_POS()], 192 + r % 8)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    em_d(EM, v)
+    gebe_zurueck 0
+Ende
+
+// mov r64, [base+disp]  8B /r
+Funktion em_ld(EM, d, base, disp)
+    em_rex(EM, 1, d, 0, base)
+    lx_bput(em_buf(EM), EM[EM_POS()], 139)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    em_modrm(EM, d, base, disp)
+    gebe_zurueck 0
+Ende
+
+// mov [base+disp], r64  89 /r
+Funktion em_st(EM, base, disp, s)
+    em_rex(EM, 1, s, 0, base)
+    lx_bput(em_buf(EM), EM[EM_POS()], 137)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    em_modrm(EM, s, base, disp)
+    gebe_zurueck 0
+Ende
+
+// lea r64, [base+disp]  8D /r
+Funktion em_lea(EM, d, base, disp)
+    em_rex(EM, 1, d, 0, base)
+    lx_bput(em_buf(EM), EM[EM_POS()], 141)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    em_modrm(EM, d, base, disp)
+    gebe_zurueck 0
+Ende
+
+// ALU r64, r64:op=01 add 29 sub 21 and 31 xor 39 cmp
+Funktion em_aluRR(EM, op, d, s)
+    em_rex(EM, 1, s, 0, d)
+    lx_bput(em_buf(EM), EM[EM_POS()], op)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    lx_bput(em_buf(EM), EM[EM_POS()], 192 + (s % 8) * 8 + d % 8)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    gebe_zurueck 0
+Ende
+
+Funktion em_addRR(EM, d, s) em_aluRR(EM, 1, d, s) Ende
+Funktion em_subRR(EM, d, s) em_aluRR(EM, 41, d, s) Ende
+Funktion em_andRR(EM, d, s) em_aluRR(EM, 33, d, s) Ende
+Funktion em_xorRR(EM, d, s) em_aluRR(EM, 49, d, s) Ende
+Funktion em_cmpRR(EM, d, s) em_aluRR(EM, 57, d, s) Ende
+
+// ALU r64, imm32:81 /ext  (ext=0 add 5 sub 7 cmp)
+Funktion em_aluRI(EM, ext, r, v)
+    em_rex(EM, 1, 0, 0, r)
+    lx_bput(em_buf(EM), EM[EM_POS()], 129)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    lx_bput(em_buf(EM), EM[EM_POS()], 192 + (ext % 8) * 8 + r % 8)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    em_d(EM, v)
+    gebe_zurueck 0
+Ende
+
+Funktion em_addRI(EM, r, v) em_aluRI(EM, 0, r, v) Ende
+Funktion em_subRI(EM, r, v) em_aluRI(EM, 5, r, v) Ende
+Funktion em_cmpRI(EM, r, v) em_aluRI(EM, 7, r, v) Ende
+
+// shl r64, imm8  C1 /4
+Funktion em_shlRI(EM, r, v)
+    em_rex(EM, 1, 0, 0, r)
+    lx_bput(em_buf(EM), EM[EM_POS()], 193)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    lx_bput(em_buf(EM), EM[EM_POS()], 224 + r % 8)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    lx_bput(em_buf(EM), EM[EM_POS()], v % 256)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    gebe_zurueck 0
+Ende
+
+// imul r64, r64  0F AF /r
+Funktion em_imulRR(EM, d, s)
+    em_rex(EM, 1, d, 0, s)
+    lx_bput(em_buf(EM), EM[EM_POS()], 15)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    lx_bput(em_buf(EM), EM[EM_POS()], 175)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    lx_bput(em_buf(EM), EM[EM_POS()], 192 + (d % 8) * 8 + s % 8)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    gebe_zurueck 0
+Ende
+
+// idiv r64  F7 /7
+Funktion em_idiv(EM, r)
+    em_rex(EM, 1, 0, 0, r)
+    lx_bput(em_buf(EM), EM[EM_POS()], 247)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    lx_bput(em_buf(EM), EM[EM_POS()], 248 + r % 8)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    gebe_zurueck 0
+Ende
+
+// neg r64  F7 /3
+Funktion em_neg(EM, r)
+    em_rex(EM, 1, 0, 0, r)
+    lx_bput(em_buf(EM), EM[EM_POS()], 247)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    lx_bput(em_buf(EM), EM[EM_POS()], 216 + r % 8)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    gebe_zurueck 0
+Ende
+
+// test r64, r64  85 /r
+Funktion em_testRR(EM, d, s)
+    em_rex(EM, 1, s, 0, d)
+    lx_bput(em_buf(EM), EM[EM_POS()], 133)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    lx_bput(em_buf(EM), EM[EM_POS()], 192 + (s % 8) * 8 + d % 8)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    gebe_zurueck 0
+Ende
+
+// setcc r8  0F 90+cc /0
+Funktion em_setcc(EM, cc, r)
+    em_rex(EM, 0, 0, 0, r)
+    lx_bput(em_buf(EM), EM[EM_POS()], 15)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    lx_bput(em_buf(EM), EM[EM_POS()], 144 + cc)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    lx_bput(em_buf(EM), EM[EM_POS()], 192 + r % 8)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    gebe_zurueck 0
+Ende
+
+// movzx r64, r/m8  0F B6 /r(寄存器形式)
+Funktion em_movzx8(EM, d, s)
+    em_rex(EM, 1, d, 0, s)
+    lx_bput(em_buf(EM), EM[EM_POS()], 15)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    lx_bput(em_buf(EM), EM[EM_POS()], 182)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    lx_bput(em_buf(EM), EM[EM_POS()], 192 + (d % 8) * 8 + s % 8)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    gebe_zurueck 0
+Ende
+
+// mov rax, [rcx+8+rax*8]  8B 84 C1 08 00 00 00 (数组取值)
+Funktion em_ldIdx(EM)
+    em_rex(EM, 1, 0, 0, 1)
+    lx_bput(em_buf(EM), EM[EM_POS()], 139)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    lx_bput(em_buf(EM), EM[EM_POS()], 132)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    lx_bput(em_buf(EM), EM[EM_POS()], 193)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    em_d(EM, 8)
+    gebe_zurueck 0
+Ende
+
+// mov [rax], rcx (寄存器间接存) 89 08
+Funktion em_stRAX(EM)
+    lx_bput(em_buf(EM), EM[EM_POS()], 137)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    lx_bput(em_buf(EM), EM[EM_POS()], 8)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    gebe_zurueck 0
+Ende
+
+// rep movsb
+Funktion em_repMovsb(EM)
+    lx_bput(em_buf(EM), EM[EM_POS()], 243)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    lx_bput(em_buf(EM), EM[EM_POS()], 164)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    gebe_zurueck 0
+Ende
+
+// ------------------------------------------------------------ 标签与跳转
+// LBO(EM[EM_LBO()]) = 标签偏移, LBD(EM[EM_LBD()]) = 定义标志
+// JFP(EM[EM_JFP()]) = 回填位置, JFL(EM[EM_JFL()]) = 回填标签
+Funktion em_newLabel(EM)
+    EM[EM_LABN()] = EM[EM_LABN()] + 1
+    LBO = EM[EM_LBO()]
+    LBO[EM[EM_LABN()]] = 0
+    LBD = EM[EM_LBD()]
+    LBD[EM[EM_LABN()]] = 0
+    gebe_zurueck EM[EM_LABN()]
+Ende
+
+Funktion em_bind(EM, lab)
+    LBO = EM[EM_LBO()]
+    LBO[lab] = EM[EM_POS()]
+    LBD = EM[EM_LBD()]
+    LBD[lab] = 1
+    gebe_zurueck 0
+Ende
+
+Funktion em_jmp(EM, lab)
+    lx_bput(em_buf(EM), EM[EM_POS()], 233)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    EM[EM_JFN()] = EM[EM_JFN()] + 1
+    JFP = EM[EM_JFP()]
+    JFP[EM[EM_JFN()]] = EM[EM_POS()]
+    JFL = EM[EM_JFL()]
+    JFL[EM[EM_JFN()]] = lab
+    em_d(EM, 0)
+    gebe_zurueck 0
+Ende
+
+Funktion em_jcc(EM, cc, lab)
+    lx_bput(em_buf(EM), EM[EM_POS()], 15)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    lx_bput(em_buf(EM), EM[EM_POS()], 128 + cc)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    EM[EM_JFN()] = EM[EM_JFN()] + 1
+    JFP = EM[EM_JFP()]
+    JFP[EM[EM_JFN()]] = EM[EM_POS()]
+    JFL = EM[EM_JFL()]
+    JFL[EM[EM_JFN()]] = lab
+    em_d(EM, 0)
+    gebe_zurueck 0
+Ende
+
+Funktion em_call(EM, lab)
+    lx_bput(em_buf(EM), EM[EM_POS()], 232)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    EM[EM_JFN()] = EM[EM_JFN()] + 1
+    JFP = EM[EM_JFP()]
+    JFP[EM[EM_JFN()]] = EM[EM_POS()]
+    JFL = EM[EM_JFL()]
+    JFL[EM[EM_JFN()]] = lab
+    em_d(EM, 0)
+    gebe_zurueck 0
+Ende
+
+// call 外部导入(imp = 导入表下标):
+//   windows/mac -> FF 15 [rip+disp] (IAT/GOT 槽),记录 Fix
+//   linux        -> 暂同,容器写入时经 PLT 处理
+Funktion em_callExt(EM, imp)
+    lx_bput(em_buf(EM), EM[EM_POS()], 255)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    lx_bput(em_buf(EM), EM[EM_POS()], 21)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    EM[EM_FXN()] = EM[EM_FXN()] + 1
+    FXOFF = EM[EM_FXOFF()]
+    FXOFF[EM[EM_FXN()]] = EM[EM_POS()]
+    FXIMP = EM[EM_FXIMP()]
+    FXIMP[EM[EM_FXN()]] = imp
+    em_d(EM, 0)
+    gebe_zurueck 0
+Ende
+
+// lea r64, [rip+本段标签](取函数首址,Parallel 用)
+Funktion em_leaLab(EM, reg, lab)
+    em_rex(EM, 1, reg, 0, 0)
+    lx_bput(em_buf(EM), EM[EM_POS()], 141)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    lx_bput(em_buf(EM), EM[EM_POS()], (reg % 8) * 8 + 5)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    EM[EM_JFN()] = EM[EM_JFN()] + 1
+    JFP = EM[EM_JFP()]
+    JFP[EM[EM_JFN()]] = EM[EM_POS()]
+    JFL = EM[EM_JFL()]
+    JFL[EM[EM_JFN()]] = lab
+    em_d(EM, 0)
+    gebe_zurueck 0
+Ende
+
+// 回填:段内标签位移 + lea 标签
+Funktion em_finish(EM)
+    LBO = EM[EM_LBO()]
+    LBD = EM[EM_LBD()]
+    JFP = EM[EM_JFP()]
+    JFL = EM[EM_JFL()]
+    i = 1
+    Solange i <= EM[EM_JFN()]
+        pos = JFP[i]
+        lab = JFL[i]
+        disp = LBO[lab] - (pos + 4)
+        lx_bput32(em_buf(EM), pos, disp % 4294967296)
+        i = i + 1
+    Ende
+    gebe_zurueck 0
+Ende
+
+// ------------------------------------------------------------ 符号表/工具
+// 名字比较(源内 off/len vs 已知字节)
+// ================================================================
+//  零内建:产物内不定义任何运行时函数。
+//  打印/拼接/分配全部内联为指令序列,只调用用户经 lux-a 导入的
+//  宿主符号 write/_write、malloc(下标1/3)。能力由用户 .staro 提供。
+// ================================================================
+// mov byte [base+disp], s8
+Funktion em_st8(EM, base, disp, s)
+    em_rex(EM, 0, 0, 0, base)
+    lx_bput(em_buf(EM), EM[EM_POS()], 136)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    em_modrm(EM, s, base, disp)
+    gebe_zurueck 0
+Ende
+
+// 写输出:约定 rdi=内容,rsi=长度 -> 调用导入 write/_write(下标1)
+Funktion cg_writeInline(EM)
+    Wenn EM[EM_TGT()] == 0
+        em_movRI32(EM, 1, 1)
+        em_movRR(EM, 2, 7)
+        em_movRR(EM, 8, 6)
+    Sonst
+        em_movRR(EM, 2, 6)
+        em_movRR(EM, 6, 7)
+        em_movRI32(EM, 7, 1)
+    Ende
+    em_callExt(EM, 1)
+    gebe_zurueck 0
+Ende
+
+// 分配堆:约定 rdi=size -> 调用导入 malloc(下标3)
+Funktion cg_mallocInline(EM)
+    Wenn EM[EM_TGT()] == 0
+        em_movRR(EM, 1, 7)
+    Ende
+    em_callExt(EM, 2)
+    gebe_zurueck 0
+Ende
+
+// 整数转字符串(内联,栈缓冲):输入 rax=n,输出 rdi=内容,rsi=长度
+Funktion cg_i2sInline(EM)
+    em_subRSP(EM, 96)
+    em_movRR(EM, 3, 4)
+    em_addRI(EM, 3, 96)
+    em_xorRR(EM, 8, 8)
+    em_testRR(EM, 0, 0)
+    em_movRI32(EM, 9, 10)
+    pPos = em_newLabel(EM)
+    pLoop = em_newLabel(EM)
+    pDone = em_newLabel(EM)
+    em_jcc(EM, ccGE(), pPos)
+    em_movRI32(EM, 8, 1)
+    em_neg(EM, 0)
+    em_bind(EM, pPos)
+    em_bind(EM, pLoop)
+    em_xorRR(EM, 2, 2)
+    em_idiv(EM, 9)
+    em_addRI(EM, 2, 48)
+    em_subRI(EM, 3, 1)
+    em_st8(EM, 3, 0, 2)
+    em_testRR(EM, 0, 0)
+    em_jcc(EM, ccNE(), pLoop)
+    em_testRR(EM, 8, 8)
+    em_jcc(EM, ccE(), pDone)
+    em_subRI(EM, 3, 1)
+    em_movRI32(EM, 2, 45)
+    em_st8(EM, 3, 0, 2)
+    em_bind(EM, pDone)
+    em_movRR(EM, 7, 3)
+    em_lea(EM, 6, 4, 96)
+    em_subRR(EM, 6, 3)
+    gebe_zurueck 0
+Ende
+
+// 字符串拼接(内联):约定 rdi=a,rsi=b,输出 rax=新串
+Funktion cg_concatInline(EM)
+    em_push(EM, 3)
+    em_movRR(EM, 10, 7)
+    em_movRR(EM, 11, 6)
+    em_ld(EM, 1, 10, 0)
+    em_ld(EM, 2, 11, 0)
+    em_addRR(EM, 1, 2)
+    em_st(EM, 4, 8, 1)
+    em_movRR(EM, 7, 1)
+    em_addRI(EM, 7, 8)
+    cg_mallocInline(EM)
+    em_movRR(EM, 3, 0)
+    em_ld(EM, 1, 4, 8)
+    em_st(EM, 3, 0, 1)
+    em_ld(EM, 6, 10, 0)
+    em_addRI(EM, 6, 8)
+    em_ld(EM, 1, 10, 0)
+    em_ld(EM, 7, 3, 0)
+    em_addRI(EM, 7, 8)
+    em_repMovsb(EM)
+    em_ld(EM, 6, 11, 0)
+    em_addRI(EM, 6, 8)
+    em_ld(EM, 1, 11, 0)
+    em_ld(EM, 7, 3, 0)
+    em_addRI(EM, 7, 8)
+    em_ld(EM, 2, 10, 0)
+    em_addRR(EM, 7, 2)
+    em_repMovsb(EM)
+    em_movRR(EM, 0, 3)
+    em_pop(EM, 3)
+    gebe_zurueck 0
+Ende
+
+Funktion cg_nameEq(SRC, off, len, kw, kwlen)
+    Wenn len != kwlen
+        gebe_zurueck 0
+    Ende
+    Wenn memcmp(SRC + 8 + off, kw + 8, len) == 0
+        gebe_zurueck 1
+    Ende
+    gebe_zurueck 0
+Ende
+
+// 源内两段名字是否相同(off1/len1 vs off2/len2)
+Funktion cg_nameEq2(SRC, off1, len1, off2, len2)
+    Wenn len1 != len2
+        gebe_zurueck 0
+    Ende
+    Wenn memcmp(SRC + 8 + off1, SRC + 8 + off2, len1) == 0
+        gebe_zurueck 1
+    Ende
+    gebe_zurueck 0
+Ende
+
+// 查找变量槽位:返回槽位(0=未找到)
+Funktion cg_varFind(EM, off, len)
+    VO = EM[EM_VO()]
+    VL = EM[EM_VL()]
+    VS = EM[EM_VS()]
+    SRC = EM[EM_SRC()]
+    i = 1
+    Solange i <= EM[EM_VARN()]
+        Wenn cg_nameEq2(SRC, VO[i], VL[i], off, len)
+            gebe_zurueck VS[i]
+        Ende
+        i = i + 1
+    Ende
+    gebe_zurueck 0
+Ende
+
+// 声明变量:已存在则复用,否则新槽(槽位从 1 起)
+Funktion cg_varDecl(EM, off, len)
+    VO = EM[EM_VO()]
+    VL = EM[EM_VL()]
+    VS = EM[EM_VS()]
+    SRC = EM[EM_SRC()]
+    i = 1
+    Solange i <= EM[EM_VARN()]
+        Wenn cg_nameEq2(SRC, VO[i], VL[i], off, len)
+            gebe_zurueck VS[i]
+        Ende
+        i = i + 1
+    Ende
+    EM[EM_VARN()] = EM[EM_VARN()] + 1
+    VO[EM[EM_VARN()]] = off
+    VL[EM[EM_VARN()]] = len
+    VS[EM[EM_VARN()]] = EM[EM_VARN()]
+    gebe_zurueck EM[EM_VARN()]
+Ende
+
+// 查找函数下标:返回函数表下标(0=未找到)
+Funktion cg_funFind(EM, off, len)
+    FO = EM[EM_FO()]
+    FL = EM[EM_FL()]
+    SRC = EM[EM_SRC()]
+    i = 1
+    Solange i <= EM[EM_FUNN()]
+        Wenn cg_nameEq2(SRC, FO[i], FL[i], off, len)
+            gebe_zurueck i
+        Ende
+        i = i + 1
+    Ende
+    gebe_zurueck 0
+Ende
+
+// 声明函数(收集):new 标签
+Funktion cg_funDecl(EM, off, len)
+    FO = EM[EM_FO()]
+    FL = EM[EM_FL()]
+    FLA = EM[EM_FLA()]
+    SRC = EM[EM_SRC()]
+    i = cg_funFind(EM, off, len)
+    Wenn i != 0
+        gebe_zurueck i
+    Ende
+    EM[EM_FUNN()] = EM[EM_FUNN()] + 1
+    FO[EM[EM_FUNN()]] = off
+    FL[EM[EM_FUNN()]] = len
+    FLA[EM[EM_FUNN()]] = em_newLabel(EM)
+    gebe_zurueck EM[EM_FUNN()]
+Ende
+
+// 导入名字比较:i 与 (off,len)。
+// io[i]<0 表示符号名在常量缓冲 IC(rt 例程用),start = -io[i]-1;否则在源内(off,len)。
+Funktion cg_impCmp(EM, i, off, len)
+    IOFF = EM[EM_IOFF()]
+    ILEN = EM[EM_ILEN()]
+    IC = EM[EM_ICONST()]
+    SRC = EM[EM_SRC()]
+    Wenn ILEN[i] != len
+        gebe_zurueck 0
+    Ende
+    Wenn IOFF[i] < 0
+        Wenn memcmp(IC + 8 + (0 - IOFF[i]) - 1, SRC + 8 + off, len) == 0
+            gebe_zurueck 1
+        Ende
+    Sonst
+        Wenn memcmp(SRC + 8 + IOFF[i], SRC + 8 + off, len) == 0
+            gebe_zurueck 1
+        Ende
+    Ende
+    gebe_zurueck 0
+Ende
+
+// 查找导入下标:按名字(0=未找到)
+Funktion cg_impFind(EM, off, len)
+    i = 1
+    Solange i <= EM[EM_IMPN()]
+        Wenn cg_impCmp(EM, i, off, len)
+            gebe_zurueck i
+        Ende
+        i = i + 1
+    Ende
+    gebe_zurueck 0
+Ende
+
+// 声明导入(去重)。off<0 表示常量缓冲符号,start = -off-1
+Funktion cg_impDecl(EM, off, len)
+    IOFF = EM[EM_IOFF()]
+    ILEN = EM[EM_ILEN()]
+    i = cg_impFind(EM, off, len)
+    Wenn i != 0
+        gebe_zurueck i
+    Ende
+    EM[EM_IMPN()] = EM[EM_IMPN()] + 1
+    IOFF[EM[EM_IMPN()]] = off
+    ILEN[EM[EM_IMPN()]] = len
+    gebe_zurueck EM[EM_IMPN()]
+Ende
+
+// 字符串池:把源内(off,len)拷入 .rodata,返回池内偏移(数据区起算)。
+// 布局:{int64 len, bytes..., 0},与 Go 版一致(内容在 +8)。
+Funktion cg_str(EM, off, len)
+    RDT = EM[EM_RDT()]
+    SRC = EM[EM_SRC()]
+    SOFF = EM[EM_SOFF()]
+    i = 1
+    Solange i <= EM[EM_STRO()]
+        p = SOFF[i]
+        Wenn p != 0 und len == lx_bget64(RDT, p) und memcmp(RDT + 8 + p + 8, SRC + 8 + off, len) == 0
+            gebe_zurueck p
+        Ende
+        i = i + 1
+    Ende
+    pos = EM[EM_POOL()]
+    EM[EM_STRO()] = EM[EM_STRO()] + 1
+    SOFF[EM[EM_STRO()]] = pos
+    lx_bput64(RDT, pos, len)
+    j = 0
+    Solange j < len
+        lx_bput(RDT, pos + 8 + j, lx_bget(SRC, off + j))
+        j = j + 1
+    Ende
+    lx_bput(RDT, pos + 8 + len, 0)
+    EM[EM_POOL()] = ((pos + 8 + len + 1 + 7) / 8) * 8
+    gebe_zurueck pos
+Ende
+
+// 把字符串字面量(内容在 +8)拷入字节缓冲,末尾补 0,返回长度
+Funktion cg_strCopy(dst, dpos, src, len)
+    memcpy(dst + 8 + dpos, src + 8, len)
+    lx_bput(dst, dpos + len, 0)
+    gebe_zurueck len
+Ende
+//  EM 槽 200..240 的缓冲指针由 main 预先写入;EM[EM_SRC()]=源字节缓冲
+//  产物外部符号只用 C 标准库:write/_write、malloc —— 零 Windows 依赖,零内建函数
+// ================================================================
+Funktion cg_init(EM, tgt)
+    EM[EM_POS()] = 0
+    EM[EM_LABN()] = 0
+    EM[EM_JFN()] = 0
+    EM[EM_FXN()] = 0
+    EM[EM_VARN()] = 0
+    EM[EM_FUNN()] = 0
+    EM[EM_IMPN()] = 0
+    EM[EM_STRO()] = 0
+    EM[EM_POOL()] = 0
+    EM[EM_ERR()] = 0
+    EM[EM_ERRL()] = 0
+    EM[EM_NPARAM()] = 0
+    EM[EM_FRAME()] = 0
+    EM[EM_TGT()] = tgt
+
+    // 产物导入符号名(常量,不在源内;IOFF 用 -(偏移+1) 标记常量缓冲)
+    IC = EM[EM_ICONST()]
+    IOFF = EM[EM_IOFF()]
+    ILEN = EM[EM_ILEN()]
+    Wenn tgt == 0
+        l1 = cg_strCopy(IC, 0, "_write", 6)
+    Sonst
+        l1 = cg_strCopy(IC, 0, "write", 5)
+    Ende
+    IOFF[1] = 0 - 0 - 1
+    ILEN[1] = l1
+    s3 = l1 + 8
+    cg_strCopy(IC, s3, "malloc", 6)
+    IOFF[2] = 0 - s3 - 1
+    ILEN[2] = 6
+    s4 = s3 + 14
+    Wenn tgt == 0
+        l4 = cg_strCopy(IC, s4, "msvcrt.dll", 10)
+    Sonst
+        Wenn tgt == 1
+            l4 = cg_strCopy(IC, s4, "libc.so.6", 9)
+        Sonst
+            l4 = cg_strCopy(IC, s4, "libSystem.B.dylib", 17)
+        Ende
+    Ende
+    EM[EM_CRTOFF()] = 0 - s4 - 1
+    EM[EM_CRTLEN()] = l4
+    EM[EM_IMPN()] = 2
+    // 第二 DLL 名常量(ws2_32.dll)放常量缓冲 offset 64
+    cg_strCopy(IC, 64, "ws2_32.dll", 10)
+    DLZ = EM[EM_IDLL()]
+    DLZ[1] = 0
+    DLZ[2] = 0
+
+    // 初始发射段 = .text
+    em_sec(EM, 0)
+    gebe_zurueck 0
+Ende
+
+// ================================================================
+//  IO 层:编译器自身读源/写产物(全平台 C 标准库,零 Windows 依赖)
+//  读:stdin 首行=输出路径,后续行=源文件路径
+//  写:产物经 fopen/fwrite/fclose 落盘
+// ================================================================
+Funktion cg_ioInit()
+    Lux-a "memcmp"
+    Lux-a "memcpy"
+    Lux-a "fopen"
+    Lux-a "fread"
+    Lux-a "fwrite"
+    Lux-a "fclose"
+    Lux-a "exit"
+    Lux-a "_read"
+    Lux-a "_write"
+    gebe_zurueck 0
+Ende
+
+// 从 stdin 读入 buf(字节缓冲),返回读到的字节数
+Funktion cg_readStdin(buf)
+    n = _read(0, buf + 8, 65536)
+    gebe_zurueck n
+Ende
+
+// 把字节缓冲写盘(全平台:先算长度再 fwrite)
+Funktion cg_writeFile(path, buf, n)
+    f = fopen(path + 8, "wb")
+    Wenn f == 0
+        gebe_zurueck 0
+    Ende
+    r = fwrite(buf + 8, 1, n, f)
+    fclose(f)
+    gebe_zurueck r
+Ende
+
+// 从文件读全部到 buf,返回字节数(0=失败)
+Funktion cg_readFile(path, buf)
+    f = fopen(path + 8, "rb")
+    Wenn f == 0
+        gebe_zurueck 0
+    Ende
+    n = fread(buf + 8, 1, 1048576, f)
+    fclose(f)
+    gebe_zurueck n
+Ende
+
+// ------------------------------------------------------------ 工具
+// 源内两段字节比较(off/len) 与字符串字面量比较
+Funktion cg_asciiEq(SRC, off, len, lit, litlen)
+    Wenn len != litlen
+        gebe_zurueck 0
+    Ende
+    Wenn memcmp(SRC + 8 + off, lit + 8, len) == 0
+        gebe_zurueck 1
+    Ende
+    gebe_zurueck 0
+Ende
+
+// 类型推导
+Funktion cg_typeOf(EM, n)
+    NDK = EM[EM_NDK()]
+    NDNM = EM[EM_NDNM()]
+    NDA = EM[EM_NDA()]
+    NDB = EM[EM_NDB()]
+    Wenn n == 0
+        gebe_zurueck tyInt()
+    Ende
+    k = NDK[n]
+    Wenn k == nd_Num()
+        gebe_zurueck tyInt()
+    Ende
+    Wenn k == nd_Str()
+        gebe_zurueck tyStr()
+    Ende
+    Wenn k == nd_Var()
+        slot = cg_varFind(EM, NDNM[n], EM[EM_NDNML()][n])
+        Wenn slot != 0
+            gebe_zurueck EM[EM_VT()][slot]
+        Ende
+        gebe_zurueck tyInt()
+    Ende
+    Wenn k == nd_Array()
+        gebe_zurueck tyArr()
+    Ende
+    Wenn k == nd_Index()
+        gebe_zurueck tyInt()
+    Ende
+    Wenn k == nd_Un()
+        gebe_zurueck tyInt()
+    Ende
+    Wenn k == nd_Bin()
+        op = NDNM[n]
+        Wenn op == 1
+            Wenn cg_typeOf(EM, NDA[n]) == tyStr() oder cg_typeOf(EM, NDB[n]) == tyStr()
+                gebe_zurueck tyStr()
+            Ende
+        Ende
+        gebe_zurueck tyInt()
+    Ende
+    gebe_zurueck tyInt()
+Ende
+
+// lea r64, [rip + (目标段,目标偏移)] —— 容器层回填
+Funktion em_leaRip(EM, reg, sec, off)
+    em_rex(EM, 1, reg, 0, 0)
+    lx_bput(em_buf(EM), EM[EM_POS()], 141)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    lx_bput(em_buf(EM), EM[EM_POS()], (reg % 8) * 8 + 5)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    EM[EM_RIPN()] = EM[EM_RIPN()] + 1
+    RIPO = EM[EM_RIPO()]
+    RIPO[EM[EM_RIPN()]] = EM[EM_POS()]
+    RIPS = EM[EM_RIPS()]
+    RIPS[EM[EM_RIPN()]] = sec
+    RIPOFF = EM[EM_RIPOFF()]
+    RIPOFF[EM[EM_RIPN()]] = off
+    em_d(EM, 0)
+    gebe_zurueck 0
+Ende
+
+// mov r/m64, imm32: C7 /0 [base+disp]
+Funktion em_stI32(EM, base, disp, v)
+    em_rex(EM, 1, 0, 0, base)
+    lx_bput(em_buf(EM), EM[EM_POS()], 199)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    em_modrm(EM, 0, base, disp)
+    em_d(EM, v)
+    gebe_zurueck 0
+Ende
+
+// mov byte [rsp], imm8 (rt_nl 用)
+Funktion em_stRSP8(EM, disp, v)
+    em_rex(EM, 0, 0, 0, 4)
+    lx_bput(em_buf(EM), EM[EM_POS()], 198)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    lx_bput(em_buf(EM), EM[EM_POS()], 4 + (disp % 8) * 8)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    lx_bput(em_buf(EM), EM[EM_POS()], v % 256)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    gebe_zurueck 0
+Ende
+
+// 函数参数寄存器数(按目标)
+Funktion cg_nregs(EM)
+    Wenn EM[EM_TGT()] == 0
+        gebe_zurueck 4
+    Ende
+    gebe_zurueck 6
+Ende
+
+// 发调用参数:计算每个参数,存 [rsp+8*i],载入寄存器。返回栈字节数
+Funktion emitArgs(EM, n)
+    NDLS = EM[EM_NDLS()]
+    NDLL = EM[EM_NDLL()]
+    LIST = EM[EM_LIST()]
+    cnt = NDLL[n]
+    Wenn cnt <= 0
+        gebe_zurueck 0
+    Ende
+    nregs = cg_nregs(EM)
+    need = 0
+    Wenn cnt > nregs
+        need = 8 * (cnt - nregs)
+    Ende
+    Wenn EM[EM_TGT()] == 0
+        need = need + 32
+    Ende
+    size = ((need + 15) / 16) * 16
+    Wenn size > 0
+        em_subRSP(EM, size)
+    Ende
+    i = 0
+    Solange i < cnt
+        c = LIST[NDLS[n] + i]
+        cg_genExpr(EM, c)
+        em_stRSP(EM, 8 * i, 0)
+        i = i + 1
+    Ende
+    em_movRI32(EM, 0, 0)
+    Wenn EM[EM_TGT()] == 0
+        Wenn cnt > 0 em_ldRSP(EM, 1, 0) Ende
+        Wenn cnt > 1 em_ldRSP(EM, 2, 8) Ende
+        Wenn cnt > 2 em_ldRSP(EM, 8, 16) Ende
+        Wenn cnt > 3 em_ldRSP(EM, 9, 24) Ende
+    Sonst
+        Wenn cnt > 0 em_ldRSP(EM, 7, 0) Ende
+        Wenn cnt > 1 em_ldRSP(EM, 6, 8) Ende
+        Wenn cnt > 2 em_ldRSP(EM, 2, 16) Ende
+        Wenn cnt > 3 em_ldRSP(EM, 1, 24) Ende
+        Wenn cnt > 4 em_ldRSP(EM, 8, 32) Ende
+        Wenn cnt > 5 em_ldRSP(EM, 9, 40) Ende
+    Ende
+    gebe_zurueck size
+Ende
+
+// 函数调用
+Funktion genCall(EM, n)
+    NDNM = EM[EM_NDNM()]
+    NDNML = EM[EM_NDNML()]
+    off = NDNM[n]
+    ln = NDNML[n]
+    fi = cg_funFind(EM, off, ln)
+    Wenn fi != 0
+        asz = emitArgs(EM, n)
+        FLA = EM[EM_FLA()]
+        em_call(EM, FLA[fi])
+        Wenn asz > 0
+            em_addRSP(EM, asz)
+        Ende
+        gebe_zurueck tyInt()
+    Ende
+    imp = cg_impFind(EM, off, ln)
+    Wenn imp != 0
+        asz = emitArgs(EM, n)
+        em_callExt(EM, imp)
+        Wenn asz > 0
+            em_addRSP(EM, asz)
+        Ende
+        gebe_zurueck tyInt()
+    Ende
+    // 未定义函数:动态登记为导入(.staro 内 Lux-a 声明的宿主符号)
+    // ws_ 前缀 -> ws2_32.dll 组(名字去 ws_ 前缀), 其余 -> msvcrt.dll
+    dnew = off
+    lnew = ln
+    dllx = 0
+    SRCg = EM[EM_SRC()]
+    Wenn ln > 3
+        Wenn lx_bget(SRCg, off) == 119
+            Wenn lx_bget(SRCg, off + 1) == 115
+                Wenn lx_bget(SRCg, off + 2) == 95
+                    dnew = off + 3
+                    lnew = ln - 3
+                    dllx = 1
+                Ende
+            Ende
+        Ende
+    Ende
+    imp = cg_impDecl(EM, dnew, lnew)
+    DLG = EM[EM_IDLL()]
+    DLG[imp] = dllx
+    asz = emitArgs(EM, n)
+    em_callExt(EM, imp)
+    Wenn asz > 0
+        em_addRSP(EM, asz)
+    Ende
+    gebe_zurueck tyInt()
+Ende
+
+// 二目运算
+Funktion genBin(EM, n)
+    NDNM = EM[EM_NDNM()]
+    NDA = EM[EM_NDA()]
+    NDB = EM[EM_NDB()]
+    op = NDNM[n]
+    a = NDA[n]
+    b = NDB[n]
+    Wenn op == 12
+        // und(短路)
+        cg_genExpr(EM, a)
+        l1 = em_newLabel(EM)
+        em_testRR(EM, 0, 0)
+        em_jcc(EM, ccE(), l1)
+        cg_genExpr(EM, b)
+        em_bind(EM, l1)
+        gebe_zurueck tyInt()
+    Ende
+    Wenn op == 13
+        // oder(短路)
+        cg_genExpr(EM, a)
+        l1 = em_newLabel(EM)
+        em_testRR(EM, 0, 0)
+        em_jcc(EM, ccNE(), l1)
+        cg_genExpr(EM, b)
+        em_bind(EM, l1)
+        gebe_zurueck tyInt()
+    Ende
+    lt = cg_genExpr(EM, a)
+    em_subRSP(EM, 16)
+    em_stRSP(EM, 8, 0)
+    rt = cg_genExpr(EM, b)
+    em_stRSP(EM, 0, 0)
+    Wenn op == 1 und (lt == tyStr() oder rt == tyStr())
+        // 字符串拼接
+        Wenn lt == tyInt()
+            em_ldRSP(EM, 7, 8)
+            cg_i2sInline(EM)
+            em_stRSP(EM, 8, 0)
+        Ende
+        Wenn rt == tyInt()
+            em_ldRSP(EM, 7, 0)
+            cg_i2sInline(EM)
+            em_stRSP(EM, 0, 0)
+        Ende
+        em_ldRSP(EM, 7, 8)
+        em_ldRSP(EM, 6, 0)
+        cg_concatInline(EM)
+        em_addRSP(EM, 16)
+        gebe_zurueck tyStr()
+    Ende
+    em_ldRSP(EM, 3, 0)
+    em_ldRSP(EM, 0, 8)
+    em_addRSP(EM, 16)
+    Wenn op == 1
+        em_addRR(EM, 0, 3)
+    Sonst
+        Wenn op == 2
+            em_subRR(EM, 0, 3)
+        Sonst
+            Wenn op == 3
+                em_imulRR(EM, 0, 3)
+            Sonst
+                Wenn op == 4
+                    em_cqo(EM)
+                    em_idiv(EM, 3)
+                Sonst
+                    Wenn op == 5
+                        em_cqo(EM)
+                        em_idiv(EM, 3)
+                        em_movRR(EM, 0, 2)
+                    Sonst
+                        Wenn op == 6
+                            em_cmpRR(EM, 0, 3)
+                            em_setcc(EM, ccE(), 0)
+                            em_movzx8(EM, 0, 0)
+                        Sonst
+                            Wenn op == 7
+                                em_cmpRR(EM, 0, 3)
+                                em_setcc(EM, ccNE(), 0)
+                                em_movzx8(EM, 0, 0)
+                            Sonst
+                                Wenn op == 8
+                                    em_cmpRR(EM, 0, 3)
+                                    em_setcc(EM, ccL(), 0)
+                                    em_movzx8(EM, 0, 0)
+                                Sonst
+                                    Wenn op == 9
+                                        em_cmpRR(EM, 0, 3)
+                                        em_setcc(EM, ccG(), 0)
+                                        em_movzx8(EM, 0, 0)
+                                    Sonst
+                                        Wenn op == 10
+                                            em_cmpRR(EM, 0, 3)
+                                            em_setcc(EM, ccLE(), 0)
+                                            em_movzx8(EM, 0, 0)
+                                        Sonst
+                                            Wenn op == 11
+                                                em_cmpRR(EM, 0, 3)
+                                                em_setcc(EM, ccGE(), 0)
+                                                em_movzx8(EM, 0, 0)
+                                            Ende
+                                        Ende
+                                    Ende
+                                Ende
+                            Ende
+                        Ende
+                    Ende
+                Ende
+            Ende
+        Ende
+    Ende
+    gebe_zurueck tyInt()
+Ende
+
+// 表达式:发射机器码,返回类型码
+Funktion cg_genExpr(EM, n)
+    NDK = EM[EM_NDK()]
+    NDNM = EM[EM_NDNM()]
+    NDNML = EM[EM_NDNML()]
+    NDIV = EM[EM_NDIV()]
+    NDSV = EM[EM_NDSV()]
+    NDSVL = EM[EM_NDSVL()]
+    NDA = EM[EM_NDA()]
+    NDB = EM[EM_NDB()]
+    NDLS = EM[EM_NDLS()]
+    NDLL = EM[EM_NDLL()]
+    LIST = EM[EM_LIST()]
+    Wenn n == 0
+        gebe_zurueck tyInt()
+    Ende
+    k = NDK[n]
+    Wenn k == nd_Num()
+        em_movRI(EM, 0, NDIV[n])
+        gebe_zurueck tyInt()
+    Ende
+    Wenn k == nd_Str()
+        p = cg_str(EM, NDSV[n], NDSVL[n])
+        em_leaRip(EM, 0, 1, p)
+        gebe_zurueck tyStr()
+    Ende
+    Wenn k == nd_Var()
+        slot = cg_varFind(EM, NDNM[n], NDNML[n])
+        em_ld(EM, 0, 5, 0 - 8 * slot)
+        gebe_zurueck cg_typeOf(EM, n)
+    Ende
+    Wenn k == nd_Un()
+        cg_genExpr(EM, NDA[n])
+        Wenn NDNM[n] == 2
+            em_neg(EM, 0)
+        Sonst
+            em_testRR(EM, 0, 0)
+            em_setcc(EM, ccE(), 0)
+            em_movzx8(EM, 0, 0)
+        Ende
+        gebe_zurueck tyInt()
+    Ende
+    Wenn k == nd_Call()
+        gebe_zurueck genCall(EM, n)
+    Ende
+    Wenn k == nd_Array()
+        cnt = NDLL[n]
+        em_movRI32(EM, 7, 8 + 8 * cnt)
+        cg_mallocInline(EM)
+        em_subRSP(EM, 16)
+        em_stRSP(EM, 0, 0)
+        em_movRI32(EM, 1, cnt)
+        em_st(EM, 0, 0, 1)
+        i = 0
+        Solange i < cnt
+            c = LIST[NDLS[n] + i]
+            cg_genExpr(EM, c)
+            em_ld(EM, 1, 4, 0)
+            em_st(EM, 1, 8 + 8 * i, 0)
+            i = i + 1
+        Ende
+        em_ld(EM, 0, 4, 0)
+        em_addRSP(EM, 16)
+        gebe_zurueck tyArr()
+    Ende
+    Wenn k == nd_Index()
+        cg_genExpr(EM, NDA[n])
+        em_subRSP(EM, 16)
+        em_stRSP(EM, 0, 0)
+        cg_genExpr(EM, NDB[n])
+        em_ld(EM, 1, 4, 0)
+        em_addRSP(EM, 16)
+        em_ldIdx(EM)
+        gebe_zurueck tyInt()
+    Ende
+    Wenn k == nd_Bin()
+        gebe_zurueck genBin(EM, n)
+    Ende
+    // 其余:空值
+    em_movRI32(EM, 0, 0)
+    gebe_zurueck tyInt()
+Ende
+
+// ------------------------------------------------------------ 栈/杂项辅助
+Funktion em_ldRSP(EM, r, d)  gebe_zurueck em_ld(EM, r, 4, d) Ende
+Funktion em_stRSP(EM, d, r)  gebe_zurueck em_st(EM, 4, d, r) Ende
+Funktion em_subRSP(EM, v)    gebe_zurueck em_subRI(EM, 4, v) Ende
+Funktion em_addRSP(EM, v)    gebe_zurueck em_addRI(EM, 4, v) Ende
+Funktion em_nop(EM)
+    lx_bput(em_buf(EM), EM[EM_POS()], 144)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    gebe_zurueck 0
+Ende
+Funktion em_int3(EM)
+    lx_bput(em_buf(EM), EM[EM_POS()], 204)
+    EM[EM_POS()] = EM[EM_POS()] + 1
+    gebe_zurueck 0
+Ende
+
+// ------------------------------------------------------------ 变量预扫描
+// 收集函数体内所有赋值目标名(去重),存 NO/NL,计数在 CNT[0]
+Funktion prescanVars(EM, n, NO, NL, CNT)
+    Wenn n == 0
+        gebe_zurueck 0
+    Ende
+    NDK = EM[EM_NDK()]
+    NDNM = EM[EM_NDNM()]
+    NDNML = EM[EM_NDNML()]
+    NDA = EM[EM_NDA()]
+    NDB = EM[EM_NDB()]
+    NDC = EM[EM_NDC()]
+    NDD = EM[EM_NDD()]
+    NDLS = EM[EM_NDLS()]
+    NDLL = EM[EM_NDLL()]
+    LIST = EM[EM_LIST()]
+    k = NDK[n]
+    Wenn k == nd_Assign()
+        off = NDNM[n]
+        ln = NDNML[n]
+        dup = 0
+        i = 1
+        Solange i <= CNT[0]
+            Wenn NO[i] == off und NL[i] == ln
+                dup = 1
+            Ende
+            i = i + 1
+        Ende
+        Wenn dup == 0
+            CNT[0] = CNT[0] + 1
+            NO[CNT[0]] = off
+            NL[CNT[0]] = ln
+        Ende
+    Sonst
+        Wenn k == nd_AssignIdx()
+            v = NDB[n]
+            off = NDNM[v]
+            ln = NDNML[v]
+            dup = 0
+            i = 1
+            Solange i <= CNT[0]
+                Wenn NO[i] == off und NL[i] == ln
+                    dup = 1
+                Ende
+                i = i + 1
+            Ende
+            Wenn dup == 0
+                CNT[0] = CNT[0] + 1
+                NO[CNT[0]] = off
+                NL[CNT[0]] = ln
+            Ende
+        Ende
+    Ende
+    Wenn NDA[n] != 0
+        prescanVars(EM, NDA[n], NO, NL, CNT)
+    Ende
+    Wenn NDB[n] != 0
+        prescanVars(EM, NDB[n], NO, NL, CNT)
+    Ende
+    Wenn NDC[n] != 0
+        prescanVars(EM, NDC[n], NO, NL, CNT)
+    Ende
+    Wenn NDD[n] != 0
+        prescanVars(EM, NDD[n], NO, NL, CNT)
+    Ende
+    i = 0
+    Solange i < NDLL[n]
+        c = LIST[NDLS[n] + i]
+        prescanVars(EM, c, NO, NL, CNT)
+        i = i + 1
+    Ende
+    gebe_zurueck 0
+Ende
+
+// 函数调用(生成机器码)
+Funktion cg_emitFunction(EM, fi)
+    FO = EM[EM_FO()]
+    FL = EM[EM_FL()]
+    FLA = EM[EM_FLA()]
+    FN = EM[EM_FN()]
+    FD = EM[EM_FD()]
+    NDLS = EM[EM_NDLS()]
+    NDLL = EM[EM_NDLL()]
+    LIST = EM[EM_LIST()]
+    SRC = EM[EM_SRC()]
+    em_bind(EM, FLA[fi])
+    em_push(EM, 5)
+    em_movRR(EM, 5, 4)
+    fnode = FD[fi]
+    body = EM[EM_NDA()][fnode]
+    nparams = FN[fi]
+    // 参数入变量表(slot 1..nparams)
+    EM[EM_VARN()] = 0
+    i = 1
+    Solange i <= nparams
+        // Func 的 LIST 里参数为 (off,len) 成对
+        o = LIST[NDLS[fnode] + 2 * (i - 1)]
+        l = LIST[NDLS[fnode] + 2 * (i - 1) + 1]
+        VO = EM[EM_VO()]
+        VO[i] = o
+        VL = EM[EM_VL()]
+        VL[i] = l
+        VS = EM[EM_VS()]
+        VS[i] = i
+        VT = EM[EM_VT()]
+        VT[i] = tyInt()
+        i = i + 1
+    Ende
+    EM[EM_VARN()] = nparams
+    // prescan 局部变量
+    CNT = EM[EM_PCNT()]
+    CNT[0] = nparams
+    NO = EM[EM_VO()]
+    NL = EM[EM_VL()]
+    prescanVars(EM, body, NO, NL, CNT)
+    EM[EM_VARN()] = CNT[0]
+    // 给预扫描出的局部变量分配槽号(1..VARN)
+    i = 1
+    Solange i <= EM[EM_VARN()]
+        VS2 = EM[EM_VS()]
+        VS2[i] = i
+        VT2 = EM[EM_VT()]
+        VT2[i] = tyInt()
+        i = i + 1
+    Ende
+    nv = CNT[0] - nparams
+    // 栈帧
+    need = 8 * (nv + nparams) + 48
+    frame = ((need + 15) / 16) * 16
+    Wenn frame < 64
+        frame = 64
+    Ende
+    em_subRSP(EM, frame)
+    // 参数从寄存器/栈入槽
+    nregs = cg_nregs(EM)
+    i = 1
+    Solange i <= nparams
+        Wenn i <= nregs
+            reg = 0
+            Wenn EM[EM_TGT()] == 0
+                Wenn i == 1 reg = 1 Ende
+                Wenn i == 2 reg = 2 Ende
+                Wenn i == 3 reg = 8 Ende
+                Wenn i == 4 reg = 9 Ende
+            Sonst
+                Wenn i == 1 reg = 7 Ende
+                Wenn i == 2 reg = 6 Ende
+                Wenn i == 3 reg = 2 Ende
+                Wenn i == 4 reg = 1 Ende
+                Wenn i == 5 reg = 8 Ende
+                Wenn i == 6 reg = 9 Ende
+            Ende
+            em_st(EM, 5, 0 - 8 * i, reg)
+        Sonst
+            Wenn EM[EM_TGT()] == 0
+                em_ld(EM, 0, 5, 8 + 8 * i)
+            Sonst
+                em_ld(EM, 0, 5, 8 * i - 40)
+            Ende
+            em_st(EM, 5, 0 - 8 * i, 0)
+        Ende
+        i = i + 1
+    Ende
+    // 局部变量清零
+    i = nparams + 1
+    Solange i <= EM[EM_VARN()]
+        em_movRI32(EM, 0, 0)
+        em_st(EM, 5, 0 - 8 * i, 0)
+        i = i + 1
+    Ende
+    // 函数体
+    cg_genStmt(EM, body)
+    em_xorRR(EM, 0, 0)
+    em_leave(EM)
+    em_ret(EM)
+    gebe_zurueck 0
+Ende
+
+// ------------------------------------------------------------ 语句
+Funktion cg_genStmt(EM, n)
+    Wenn n == 0
+        gebe_zurueck 0
+    Ende
+    NDK = EM[EM_NDK()]
+    NDNM = EM[EM_NDNM()]
+    NDNML = EM[EM_NDNML()]
+    NDA = EM[EM_NDA()]
+    NDB = EM[EM_NDB()]
+    NDC = EM[EM_NDC()]
+    NDLS = EM[EM_NDLS()]
+    NDLL = EM[EM_NDLL()]
+    LIST = EM[EM_LIST()]
+    k = NDK[n]
+    Wenn k == nd_Block()
+        i = 0
+        Solange i < NDLL[n]
+            cg_genStmt(EM, LIST[NDLS[n] + i])
+            i = i + 1
+        Ende
+        gebe_zurueck 0
+    Ende
+    Wenn k == nd_Assign()
+        ty = cg_genExpr(EM, NDA[n])
+        slot = cg_varDecl(EM, NDNM[n], NDNML[n])
+        em_st(EM, 5, 0 - 8 * slot, 0)
+        VT2 = EM[EM_VT()]
+        VT2[slot] = ty
+        gebe_zurueck 0
+    Ende
+    Wenn k == nd_AssignIdx()
+        cg_genExpr(EM, NDB[n])
+        em_subRSP(EM, 16)
+        em_stRSP(EM, 8, 0)
+        cg_genExpr(EM, NDC[n])
+        em_movRR(EM, 1, 0)
+        em_shlRI(EM, 1, 3)
+        em_ld(EM, 0, 4, 8)
+        em_addRR(EM, 0, 1)
+        em_addRI(EM, 0, 8)
+        em_stRSP(EM, 8, 0)
+        cg_genExpr(EM, NDA[n])
+        em_movRR(EM, 1, 0)
+        em_ld(EM, 0, 4, 8)
+        em_addRSP(EM, 16)
+        em_stRAX(EM)
+        gebe_zurueck 0
+    Ende
+    Wenn k == nd_Print()
+        ty = cg_genExpr(EM, NDA[n])
+        em_movRR(EM, 7, 0)
+        Wenn ty == tyStr() oder ty == tyArr()
+            em_ld(EM, 6, 0, 0)
+            em_addRI(EM, 0, 8)
+            em_movRR(EM, 7, 0)
+            cg_writeInline(EM)
+        Sonst
+            cg_i2sInline(EM)
+            cg_writeInline(EM)
+            em_addRSP(EM, 96)
+        Ende
+        gebe_zurueck 0
+    Ende
+    Wenn k == nd_Return()
+        Wenn NDA[n] != 0
+            cg_genExpr(EM, NDA[n])
+        Sonst
+            em_xorRR(EM, 0, 0)
+        Ende
+        em_leave(EM)
+        em_ret(EM)
+        gebe_zurueck 0
+    Ende
+    Wenn k == nd_If()
+        lElse = em_newLabel(EM)
+        lEnd = em_newLabel(EM)
+        cg_genExpr(EM, NDA[n])
+        em_testRR(EM, 0, 0)
+        em_jcc(EM, ccE(), lElse)
+        cg_genStmt(EM, NDB[n])
+        em_jmp(EM, lEnd)
+        em_bind(EM, lElse)
+        Wenn NDC[n] != 0
+            cg_genStmt(EM, NDC[n])
+        Ende
+        em_bind(EM, lEnd)
+        gebe_zurueck 0
+    Ende
+    Wenn k == nd_While()
+        lTop = em_newLabel(EM)
+        lEnd = em_newLabel(EM)
+        em_bind(EM, lTop)
+        cg_genExpr(EM, NDA[n])
+        em_testRR(EM, 0, 0)
+        em_jcc(EM, ccE(), lEnd)
+        cg_genStmt(EM, NDB[n])
+        em_jmp(EM, lTop)
+        em_bind(EM, lEnd)
+        gebe_zurueck 0
+    Ende
+    Wenn k == nd_Linx()
+        em_nop(EM)
+        gebe_zurueck 0
+    Ende
+    Wenn k == nd_Parallel()
+        i = 0
+        Solange i < NDLL[n]
+            cg_genStmt(EM, LIST[NDLS[n] + i])
+            i = i + 1
+        Ende
+        gebe_zurueck 0
+    Ende
+    cg_genExpr(EM, n)
+    gebe_zurueck 0
+Ende
+
+// ------------------------------------------------------------ CRT 运行时
+// 产物无内建函数:仅内联调用宿主 C 运行时 write/_write、malloc,零 Windows 专属 API。
+// 内部 ABI:rt_write(rdi=buf,rsi=len) rt_pstr(rdi=strptr) rt_pint(rdi=n)
+//         rt_alloc(rdi=size)->rax  rt_i2s(rdi=n)->rax  rt_concat(rdi=a,rsi=b)->rax
+Funktion outB(EM, v)
+    OUT = EM[EM_OUT()]
+    lx_bput(OUT, EM[EM_OUTPOS()], v % 256)
+    EM[EM_OUTPOS()] = EM[EM_OUTPOS()] + 1
+    gebe_zurueck 0
+Ende
+Funktion outD(EM, v)
+    lx_bput32(EM[EM_OUT()], EM[EM_OUTPOS()], v % 4294967296)
+    EM[EM_OUTPOS()] = EM[EM_OUTPOS()] + 4
+    gebe_zurueck 0
+Ende
+Funktion outQ(EM, v)
+    lx_bput64(EM[EM_OUT()], EM[EM_OUTPOS()], v)
+    EM[EM_OUTPOS()] = EM[EM_OUTPOS()] + 8
+    gebe_zurueck 0
+Ende
+Funktion outZ(EM, n)
+    i = 0
+    Solange i < n
+        lx_bput(EM[EM_OUT()], EM[EM_OUTPOS()], 0)
+        EM[EM_OUTPOS()] = EM[EM_OUTPOS()] + 1
+        i = i + 1
+    Ende
+    gebe_zurueck 0
+Ende
+Funktion outAlign(EM, a)
+    Solange EM[EM_OUTPOS()] % a != 0
+        lx_bput(EM[EM_OUT()], EM[EM_OUTPOS()], 0)
+        EM[EM_OUTPOS()] = EM[EM_OUTPOS()] + 1
+    Ende
+    gebe_zurueck 0
+Ende
+
+// 导入函数 i 的名字字节写入 OUT[pos],返回名字长度
+Funktion cg_impNameLen(EM, i)
+    ILEN = EM[EM_ILEN()]
+    gebe_zurueck ILEN[i]
+Ende
+Funktion cg_impNameCopy(EM, i, OUT, pos)
+    IOFF = EM[EM_IOFF()]
+    ILEN = EM[EM_ILEN()]
+    IC = EM[EM_ICONST()]
+    SRC = EM[EM_SRC()]
+    ln = ILEN[i]
+    j = 0
+    Solange j < ln
+        c = 0
+        Wenn IOFF[i] < 0
+            c = lx_bget(IC, (0 - IOFF[i]) - 1 + j)
+        Sonst
+            c = lx_bget(SRC, IOFF[i] + j)
+        Ende
+        lx_bput(OUT, pos + j, c)
+        j = j + 1
+    Ende
+    lx_bput(OUT, pos + ln, 0)
+    gebe_zurueck ln
+Ende
+
+// 段内第 k 个段(0=text 1=rdata 2=data 3=idata)的文件写偏移与长度
+Funktion cg_secFileOff(EM, k)
+    // 由调用方管理:这里只回填用
+    gebe_zurueck 0
+Ende
+
+// 计算 .idata 节长度(2 个 DLL: msvcrt + ws2_32)
+Funktion cg_idataLen(EM)
+    n = EM[EM_IMPN()]
+    DL = EM[EM_IDLL()]
+    c0 = 0
+    c1 = 0
+    i = 1
+    Solange i <= n
+        Wenn DL[i] == 1
+            c1 = c1 + 1
+        Sonst
+            c0 = c0 + 1
+        Ende
+        i = i + 1
+    Ende
+    sz = 60
+    sz = sz + (c0 + 1) * 16 + (c1 + 1) * 16
+    i = 1
+    Solange i <= n
+        l = EM[EM_ILEN()][i]
+        hn = 2 + l + 1
+        Wenn hn % 2 != 0
+            hn = hn + 1
+        Ende
+        sz = sz + hn
+        i = i + 1
+    Ende
+    sz = sz + 24
+    gebe_zurueck sz
+Ende
+
+// ================================================================
+//  PE32+(windows) 容器写入
+// ================================================================
+Funktion cg_writePE(EM, path)
+    TEXT = EM[EM_TXT()]
+    RDT = EM[EM_RDT()]
+    DAT = EM[EM_DAT()]
+    OUT = EM[EM_OUT()]
+    tl = EM[EM_TEXTLEN()]
+    rl = EM[EM_RDTLEN()]
+    dl = EM[EM_DATLEN()]
+    dlpad = ((dl + 511) / 512) * 512
+    Wenn dlpad == 0
+        dlpad = 512
+    Ende
+    rlpad = ((rl + 511) / 512) * 512
+    Wenn rlpad == 0
+        rlpad = 512
+    Ende
+    n = EM[EM_IMPN()]
+    idlen = cg_idataLen(EM)
+    // 段 RVA
+    textRva = 4096
+    rdataRva = ((textRva + tl + 4095) / 4096) * 4096
+    dataRva = ((rdataRva + rl + 4095) / 4096) * 4096
+    Wenn dataRva <= rdataRva
+        dataRva = rdataRva + 4096
+    Ende
+    idataRva = ((dataRva + dl + 4095) / 4096) * 4096
+    Wenn idataRva <= dataRva
+        idataRva = dataRva + 4096
+    Ende
+    imageSize = idataRva + ((idlen + 4095) / 4096) * 4096
+    // 头
+    hdrSize = 64 + 4 + 20 + 240 + 4 * 40
+    hdrAligned = ((hdrSize + 511) / 512) * 512
+    EM[EM_HDRLEN()] = hdrAligned
+    EM[EM_OUTPOS()] = 0
+    // DOS 头
+    outB(EM, 77)
+    outB(EM, 90)
+    outZ(EM, 58)
+    outD(EM, 64)
+    // PE 签名
+    outD(EM, 17744)
+    // COFF
+    outB(EM, 100)
+    outB(EM, 134)
+    outB(EM, 4)
+    outB(EM, 0)
+    outZ(EM, 12)
+    outB(EM, 240)
+    outB(EM, 0)
+    outB(EM, 34)
+    outB(EM, 0)
+    // Optional(PE32+)
+    outD(EM, 523)
+    outD(EM, tl)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, textRva + EM[EM_ENTRY()])
+    outD(EM, textRva)
+    outQ(EM, 5368709120)
+    outD(EM, 4096)
+    outD(EM, 512)
+    outD(EM, 6)
+    outD(EM, 0)
+    outD(EM, 6)
+    outD(EM, 0)
+    outD(EM, imageSize)
+    outD(EM, hdrAligned)
+    outD(EM, 0)
+    outB(EM, 3)
+    outB(EM, 0)
+    outB(EM, 0)
+    outB(EM, 129)
+    outQ(EM, 8388608)
+    outQ(EM, 4096)
+    outQ(EM, 1048576)
+    outQ(EM, 4096)
+    outD(EM, 0)
+    outD(EM, 16)
+        // 数据目录(16)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, idataRva)
+    outD(EM, idlen)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, 0)
+    // 节表 4 个
+    // .text
+    outB(EM, 46)
+    outB(EM, 116)
+    outB(EM, 101)
+    outB(EM, 120)
+    outB(EM, 116)
+    outB(EM, 0)
+    outB(EM, 0)
+    outB(EM, 0)
+    outD(EM, tl)
+    outD(EM, textRva)
+    outD(EM, ((tl + 511) / 512) * 512)
+    outD(EM, hdrAligned)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, 1610612768)
+    // .rodata
+    outB(EM, 46)
+    outB(EM, 114)
+    outB(EM, 111)
+    outB(EM, 100)
+    outB(EM, 97)
+    outB(EM, 116)
+    outB(EM, 97)
+    outB(EM, 0)
+    outD(EM, rl)
+    outD(EM, rdataRva)
+    outD(EM, rlpad)
+    outD(EM, hdrAligned + ((tl + 511) / 512) * 512)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, 1073741824)
+    // .data
+    outB(EM, 46)
+    outB(EM, 100)
+    outB(EM, 97)
+    outB(EM, 116)
+    outB(EM, 97)
+    outB(EM, 0)
+    outB(EM, 0)
+    outB(EM, 0)
+    outD(EM, dl)
+    outD(EM, dataRva)
+    outD(EM, dlpad)
+    outD(EM, hdrAligned + ((tl + 511) / 512) * 512 + rlpad)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, 3221225536)
+    // .idata
+    outB(EM, 46)
+    outB(EM, 105)
+    outB(EM, 100)
+    outB(EM, 97)
+    outB(EM, 116)
+    outB(EM, 97)
+    outB(EM, 0)
+    outB(EM, 0)
+    outD(EM, idlen)
+    outD(EM, idataRva)
+    outD(EM, ((idlen + 511) / 512) * 512)
+    outD(EM, hdrAligned + ((tl + 511) / 512) * 512 + rlpad + dlpad)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, 3221225536)
+    // 对齐到文件对齐
+    outAlign(EM, 512)
+    // ---- 节数据 ----
+    i = 0
+    Solange i < tl
+        outB(EM, lx_bget(TEXT, i))
+        i = i + 1
+    Ende
+    outAlign(EM, 512)
+    i = 0
+    Solange i < rl
+        outB(EM, lx_bget(RDT, i))
+        i = i + 1
+    Ende
+    outZ(EM, rlpad - rl)
+    outAlign(EM, 512)
+    i = 0
+    Solange i < dl
+        outB(EM, lx_bget(DAT, i))
+        i = i + 1
+    Ende
+    outZ(EM, dlpad - dl)
+    outAlign(EM, 512)
+    // ---- .idata 内容: 双 DLL(msvcrt.dll + ws2_32.dll) ----
+    DL = EM[EM_IDLL()]
+    c0 = 0
+    c1 = 0
+    i = 1
+    Solange i <= n
+        Wenn DL[i] == 1
+            c1 = c1 + 1
+        Sonst
+            c0 = c0 + 1
+        Ende
+        i = i + 1
+    Ende
+    ilt0 = idataRva + 60
+    iat0 = ilt0 + (c0 + 1) * 8
+    ilt1 = iat0 + (c0 + 1) * 8
+    iat1 = ilt1 + (c1 + 1) * 8
+    hnStart = iat1 + (c1 + 1) * 8
+    EM[EM_IATRVA()] = iat0
+    // hint/name 总长与 dll0 组长度
+    hntot = 0
+    sum0 = 0
+    i = 1
+    Solange i <= n
+        l = EM[EM_ILEN()][i]
+        hn = 2 + l + 1
+        Wenn hn % 2 != 0
+            hn = hn + 1
+        Ende
+        hntot = hntot + hn
+        Wenn DL[i] == 0
+            sum0 = sum0 + hn
+        Ende
+        i = i + 1
+    Ende
+    hn1 = hnStart + sum0
+    dnm0 = hnStart + hntot
+    dnm1 = dnm0 + 12
+    // descriptors (3 x 20B = 60)
+    outD(EM, ilt0)
+    outD(EM, 0)
+    outD(EM, 0)
+    outD(EM, dnm0)
+    outD(EM, iat0)
+    Wenn c1 > 0
+        outD(EM, ilt1)
+        outD(EM, 0)
+        outD(EM, 0)
+        outD(EM, dnm1)
+        outD(EM, iat1)
+    Sonst
+        outZ(EM, 20)
+    Ende
+    outZ(EM, 20)
+    // ILT0
+    hnRva = hnStart
+    i = 1
+    Solange i <= n
+        Wenn DL[i] == 0
+            outD(EM, hnRva)
+            outD(EM, 0)
+            l = EM[EM_ILEN()][i]
+            hn = 2 + l + 1
+            Wenn hn % 2 != 0
+                hn = hn + 1
+            Ende
+            hnRva = hnRva + hn
+        Ende
+        i = i + 1
+    Ende
+    outQ(EM, 0)
+    // IAT0
+    hnRva = hnStart
+    i = 1
+    Solange i <= n
+        Wenn DL[i] == 0
+            outD(EM, hnRva)
+            outD(EM, 0)
+            l = EM[EM_ILEN()][i]
+            hn = 2 + l + 1
+            Wenn hn % 2 != 0
+                hn = hn + 1
+            Ende
+            hnRva = hnRva + hn
+        Ende
+        i = i + 1
+    Ende
+    outQ(EM, 0)
+    // ILT1
+    hnRva = hn1
+    i = 1
+    Solange i <= n
+        Wenn DL[i] == 1
+            outD(EM, hnRva)
+            outD(EM, 0)
+            l = EM[EM_ILEN()][i]
+            hn = 2 + l + 1
+            Wenn hn % 2 != 0
+                hn = hn + 1
+            Ende
+            hnRva = hnRva + hn
+        Ende
+        i = i + 1
+    Ende
+    outQ(EM, 0)
+    // IAT1
+    hnRva = hn1
+    i = 1
+    Solange i <= n
+        Wenn DL[i] == 1
+            outD(EM, hnRva)
+            outD(EM, 0)
+            l = EM[EM_ILEN()][i]
+            hn = 2 + l + 1
+            Wenn hn % 2 != 0
+                hn = hn + 1
+            Ende
+            hnRva = hnRva + hn
+        Ende
+        i = i + 1
+    Ende
+    outQ(EM, 0)
+    // hint/name dll0 group
+    i = 1
+    Solange i <= n
+        Wenn DL[i] == 0
+            outB(EM, 0)
+            outB(EM, 0)
+            cg_impNameCopy(EM, i, OUT, EM[EM_OUTPOS()])
+            EM[EM_OUTPOS()] = EM[EM_OUTPOS()] + EM[EM_ILEN()][i] + 1
+            outAlign(EM, 2)
+        Ende
+        i = i + 1
+    Ende
+    // hint/name dll1 group
+    i = 1
+    Solange i <= n
+        Wenn DL[i] == 1
+            outB(EM, 0)
+            outB(EM, 0)
+            cg_impNameCopy(EM, i, OUT, EM[EM_OUTPOS()])
+            EM[EM_OUTPOS()] = EM[EM_OUTPOS()] + EM[EM_ILEN()][i] + 1
+            outAlign(EM, 2)
+        Ende
+        i = i + 1
+    Ende
+    // dll0 name (msvcrt.dll) from ICONST CRTOFF
+    IOFF = EM[EM_IOFF()]
+    IC = EM[EM_ICONST()]
+    dl2 = EM[EM_CRTLEN()]
+    j = 0
+    Solange j < dl2
+        lx_bput(OUT, EM[EM_OUTPOS()], lx_bget(IC, (0 - EM[EM_CRTOFF()]) - 1 + j))
+        EM[EM_OUTPOS()] = EM[EM_OUTPOS()] + 1
+        j = j + 1
+    Ende
+    lx_bput(OUT, EM[EM_OUTPOS()], 0)
+    EM[EM_OUTPOS()] = EM[EM_OUTPOS()] + 1
+    outAlign(EM, 2)
+    // dll1 name (ws2_32.dll) from ICONST offset 64
+    j = 0
+    Solange j < 10
+        lx_bput(OUT, EM[EM_OUTPOS()], lx_bget(IC, 64 + j))
+        EM[EM_OUTPOS()] = EM[EM_OUTPOS()] + 1
+        j = j + 1
+    Ende
+    lx_bput(OUT, EM[EM_OUTPOS()], 0)
+    EM[EM_OUTPOS()] = EM[EM_OUTPOS()] + 1
+    outAlign(EM, 2)
+    outAlign(EM, 512)
+    // ---- 回填 rip fix ----
+    i = 1
+    Solange i <= EM[EM_RIPN()]
+        pos = EM[EM_RIPO()][i]
+        sec = EM[EM_RIPS()][i]
+        off = EM[EM_RIPOFF()][i]
+        tgt = 0
+        Wenn sec == 0
+            tgt = textRva + off
+        Sonst
+            Wenn sec == 1
+                tgt = rdataRva + off
+            Sonst
+                tgt = dataRva + off
+            Ende
+        Ende
+        here = textRva + pos + 4
+        disp = tgt - here
+        lx_bput32(OUT, hdrAligned + pos, disp % 4294967296)
+        i = i + 1
+    Ende
+    // ---- 回填 callExt -> IAT ----
+    i = 1
+    Solange i <= EM[EM_FXN()]
+        pos = EM[EM_FXOFF()][i]
+        imp = EM[EM_FXIMP()][i]
+        d1 = DL[imp]
+        cnt = 0
+        k2 = 1
+        Solange k2 <= imp
+            Wenn DL[k2] == d1
+                cnt = cnt + 1
+            Ende
+            k2 = k2 + 1
+        Ende
+        Wenn d1 == 1
+            tgt = iat1 + (cnt - 1) * 8
+        Sonst
+            tgt = iat0 + (cnt - 1) * 8
+        Ende
+        here = textRva + pos + 4
+        disp = tgt - here
+        lx_bput32(OUT, hdrAligned + pos, disp % 4294967296)
+        i = i + 1
+    Ende
+    // 产物输出:stdout 分块 _write(零文件 API,跨平台)
+    Lux-a "_setmode"
+    _setmode(1, 32768)
+    total = EM[EM_OUTPOS()]
+    off = 0
+    Solange off < total
+        chunk = 65536
+        rest = total - off
+        Wenn rest < chunk
+            chunk = rest
+        Ende
+        _write(1, OUT + 8 + off, chunk)
+        off = off + chunk
+    Ende
+    gebe_zurueck 0
+Ende
+
+// ================================================================
+//  主发射驱动(零内建)
+//  parse 布局:Program 节点 LIST=顶层节点;Func 节点:
+//    ND_NM/ND_NML=函数名, LIST=参数(off,len 成对), ND_A=函数体,
+//    参数数=ND_LL/2
+// ================================================================
+Funktion cg_compile(EM, prog, path)
+    EM[EM_NDPROG()] = prog
+    NDLS = EM[EM_NDLS()]
+    NDLL = EM[EM_NDLL()]
+    LIST = EM[EM_LIST()]
+    ND_NM = EM[EM_NDNM()]
+    ND_NML = EM[EM_NDNML()]
+    SRC = EM[EM_SRC()]
+
+    // 第一遍:预声明全部顶层函数(分配标签)
+    nfun = NDLL[prog]
+    i = 0
+    Solange i < nfun
+        node = LIST[NDLS[prog] + i]
+        k = EM[EM_NDK()][node]
+        Wenn k == nd_Func()
+            cg_funDecl(EM, ND_NM[node], ND_NML[node])
+        Ende
+        i = i + 1
+    Ende
+
+    // 第二遍:发射每个函数体,并定位 main
+    i = 0
+    Solange i < nfun
+        node = LIST[NDLS[prog] + i]
+        k = EM[EM_NDK()][node]
+        Wenn k == nd_Func()
+            foff = ND_NM[node]
+            flen = ND_NML[node]
+            fi = cg_funFind(EM, foff, flen)
+            EM[EM_CURFUN()] = fi
+            FN = EM[EM_FN()]
+            FN[fi] = NDLL[node] / 2
+            FD = EM[EM_FD()]
+            FD[fi] = node
+            Wenn flen == 4
+                Wenn lx_bget(SRC, foff) == 109 und lx_bget(SRC, foff + 1) == 97 und lx_bget(SRC, foff + 2) == 105 und lx_bget(SRC, foff + 3) == 110
+                    EM[EM_MAIN()] = fi
+                Ende
+            Ende
+            cg_emitFunction(EM, fi)
+        Ende
+        i = i + 1
+    Ende
+
+    // 跳转回填
+    em_finish(EM)
+
+    // 段长:.text = 当前 .text 写偏移,.rodata = 池写偏移,.data 暂为 0
+    EM[EM_TEXTLEN()] = EM[EM_POS()]
+    EM[EM_RDTLEN()] = EM[EM_POOL()]
+    EM[EM_DATLEN()] = 0
+
+    // 入口偏移 = main 标签在 .text 中的偏移
+    mainfi = EM[EM_MAIN()]
+    Wenn mainfi != 0
+        EM[EM_ENTRY()] = EM[EM_LBO()][EM[EM_FLA()][mainfi]]
+    Sonst
+        EM[EM_ENTRY()] = 0
+    Ende
+
+    // 写容器(三平台由 tgt 选择;此处统一走 cg_writePE 占位,ELF/Mach 后续同构扩展)
+    Wenn EM[EM_TGT()] == 0
+        cg_writePE(EM, path)
+    Sonst
+        cg_writePE(EM, path)
+    Ende
+    gebe_zurueck 0
+Ende

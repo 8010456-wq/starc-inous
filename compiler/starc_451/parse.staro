@@ -1,0 +1,611 @@
+// ============================================================================
+//  parse.staro —— StarC 自举编译器 · 递归下降语法分析(Token 流 -> 平坦 AST)
+//  ----------------------------------------------------------------------------
+//  AST 节点存为平坦数组:每个节点占据 ND_* 的同一下标。
+//    ND_K/L/IV/SV/SVL  + 名字(ND_NM,ND_NML 为源内偏移/长) + 孩子 ND_A..ND_D
+//    列表子节点放 LIST 平坦数组,节点的 List=(ND_LS,ND_LL)。
+//  节点下标 0 保留为"无效",节点从 1 起。
+//  解析器状态 PRS[0]=当前 token 下标(预词法,无前瞻缓冲,peek=PRS[0]+1)。
+//  全部逻辑在本 .staro 内,零内建。
+// ============================================================================
+
+// ------------------------------------------------------------ 节点种类
+
+Funktion nd_Program()  gebe_zurueck 0  Ende
+Funktion nd_Func()     gebe_zurueck 1  Ende
+Funktion nd_Block()    gebe_zurueck 2  Ende
+Funktion nd_Assign()   gebe_zurueck 3  Ende
+Funktion nd_Print()    gebe_zurueck 4  Ende
+Funktion nd_Return()   gebe_zurueck 5  Ende
+Funktion nd_If()       gebe_zurueck 6  Ende
+Funktion nd_While()    gebe_zurueck 7  Ende
+Funktion nd_Linx()     gebe_zurueck 8  Ende
+Funktion nd_Parallel() gebe_zurueck 9  Ende
+Funktion nd_Bin()      gebe_zurueck 10 Ende
+Funktion nd_Un()       gebe_zurueck 11 Ende
+Funktion nd_Num()      gebe_zurueck 12 Ende
+Funktion nd_Str()      gebe_zurueck 13 Ende
+Funktion nd_Var()      gebe_zurueck 14 Ende
+Funktion nd_Call()     gebe_zurueck 15 Ende
+Funktion nd_Index()    gebe_zurueck 16 Ende
+Funktion nd_Array()    gebe_zurueck 17 Ende
+Funktion nd_Export()   gebe_zurueck 18 Ende
+Funktion nd_AssignIdx()
+    gebe_zurueck 19
+Ende
+
+// ------------------------------------------------------------ 节点工厂
+
+// 新建节点,返回下标(从 1 起)
+Funktion nd_new(ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, k, line)
+    n = ND_K[0] + 1
+    ND_K[0] = n
+    ND_L[0] = n
+    ND_NM[0] = n
+    ND_NML[0] = n
+    ND_IV[0] = n
+    ND_SV[0] = n
+    ND_SVL[0] = n
+    ND_A[0] = n
+    ND_B[0] = n
+    ND_C[0] = n
+    ND_D[0] = n
+    ND_LS[0] = n
+    ND_LL[0] = n
+    ND_K[n] = k
+    ND_L[n] = line
+    ND_NM[n] = 0
+    ND_NML[n] = 0
+    ND_IV[n] = 0
+    ND_SV[n] = 0
+    ND_SVL[n] = 0
+    ND_A[n] = 0
+    ND_B[n] = 0
+    ND_C[n] = 0
+    ND_D[n] = 0
+    ND_LS[n] = 0
+    ND_LL[n] = 0
+    gebe_zurueck n
+Ende
+
+// 把节点 c 追加到节点 n 的列表
+// LIST[0] 是全局分配游标;若本列表区段被后续列表挤压,整段搬运到游标之后
+Funktion nd_listpush(LIST, ND_LS, ND_LL, n, c)
+    Wenn ND_LS[n] == 0
+        LIST[0] = LIST[0] + 1
+        ND_LS[n] = LIST[0]
+        ND_LL[n] = 0
+    Sonst
+        pos = ND_LS[n] + ND_LL[n]
+        Wenn pos <= LIST[0]
+            nnew = LIST[0] + 1
+            j = 0
+            Solange j < ND_LL[n]
+                LIST[nnew + j] = LIST[ND_LS[n] + j]
+                j = j + 1
+            Ende
+            ND_LS[n] = nnew
+        Ende
+    Ende
+    pos = ND_LS[n] + ND_LL[n]
+    LIST[pos] = c
+    ND_LL[n] = ND_LL[n] + 1
+    LIST[0] = pos
+    gebe_zurueck 0
+Ende
+
+// ------------------------------------------------------------ token 访问
+
+Funktion p_k(PRS, TK_K)      gebe_zurueck TK_K[PRS[0]] Ende
+Funktion p_k2(PRS, TK_K)     gebe_zurueck TK_K[PRS[0] + 1] Ende
+Funktion p_ival(PRS, TK_I)   gebe_zurueck TK_I[PRS[0]] Ende
+Funktion p_off(PRS, TK_O)    gebe_zurueck TK_O[PRS[0]] Ende
+Funktion p_len(PRS, TK_L)    gebe_zurueck TK_L[PRS[0]] Ende
+Funktion p_line(PRS, TK_LN)  gebe_zurueck TK_LN[PRS[0]] Ende
+Funktion p_next(PRS)
+    PRS[0] = PRS[0] + 1
+    gebe_zurueck 0
+Ende
+
+Funktion p_at(PRS, TK_K, k)
+    Wenn TK_K[PRS[0]] == k
+        gebe_zurueck 1
+    Ende
+    gebe_zurueck 0
+Ende
+
+Funktion p_accept(PRS, TK_K, k)
+    Wenn TK_K[PRS[0]] == k
+        PRS[0] = PRS[0] + 1
+        gebe_zurueck 1
+    Ende
+    gebe_zurueck 0
+Ende
+
+// 期望某 token,否则报错并置错误标志
+Funktion p_expect(PRS, TK_K, TK_LN, ERR, k, what)
+    Wenn TK_K[PRS[0]] != k
+        ERR[0] = TK_LN[PRS[0]]
+        ERR[1] = 1
+    Sonst
+        PRS[0] = PRS[0] + 1
+    Ende
+    gebe_zurueck 0
+Ende
+
+// ------------------------------------------------------------ 表达式
+
+// 返回节点下标
+Funktion p_primary(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+    t = TK_K[PRS[0]]
+    line = TK_LN[PRS[0]]
+    Wenn t == 1
+        // 数字
+        iv = TK_I[PRS[0]]
+        PRS[0] = PRS[0] + 1
+        n = nd_new(ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, nd_Num(), line)
+        ND_IV[n] = iv
+        gebe_zurueck n
+    Sonst
+        Wenn t == 2
+            // 字符串
+            off = TK_O[PRS[0]]
+            ln = TK_L[PRS[0]]
+            PRS[0] = PRS[0] + 1
+            n = nd_new(ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, nd_Str(), line)
+            ND_SV[n] = off
+            ND_SVL[n] = ln
+            gebe_zurueck n
+        Sonst
+            Wenn t == 12
+                // wahr -> 1
+                PRS[0] = PRS[0] + 1
+                n = nd_new(ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, nd_Num(), line)
+                ND_IV[n] = 1
+                gebe_zurueck n
+            Sonst
+                Wenn t == 13
+                    PRS[0] = PRS[0] + 1
+                    n = nd_new(ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, nd_Num(), line)
+                    ND_IV[n] = 0
+                    gebe_zurueck n
+                Sonst
+                    Wenn t == 36
+                        PRS[0] = PRS[0] + 1
+                        e = p_expr(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+                        p_expect(PRS, TK_K, TK_LN, ERR, 37, ")")
+                        gebe_zurueck e
+                    Sonst
+                        Wenn t == 38
+                            PRS[0] = PRS[0] + 1
+                            n = nd_new(ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, nd_Array(), line)
+                            Wenn TK_K[PRS[0]] != 39
+                                e = p_expr(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+                                nd_listpush(LIST, ND_LS, ND_LL, n, e)
+                                go = 1
+                                Solange go == 1
+                                    Wenn p_accept(PRS, TK_K, 42)
+                                        e = p_expr(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+                                        nd_listpush(LIST, ND_LS, ND_LL, n, e)
+                                    Sonst
+                                        go = 0
+                                    Ende
+                                Ende
+                            Ende
+                            p_expect(PRS, TK_K, TK_LN, ERR, 39, "]")
+                            gebe_zurueck n
+                        Sonst
+                            Wenn t == 3
+                                // 标识符
+                                off = TK_O[PRS[0]]
+                                ln = TK_L[PRS[0]]
+                                PRS[0] = PRS[0] + 1
+                                Wenn TK_K[PRS[0]] == 36
+                                    PRS[0] = PRS[0] + 1
+                                    n = nd_new(ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, nd_Call(), line)
+                                    ND_NM[n] = off
+                                    ND_NML[n] = ln
+                                    Wenn TK_K[PRS[0]] != 37
+                                        e = p_expr(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+                                        nd_listpush(LIST, ND_LS, ND_LL, n, e)
+                                        go = 1
+                                        Solange go == 1
+                                            Wenn p_accept(PRS, TK_K, 42)
+                                                e = p_expr(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+                                                nd_listpush(LIST, ND_LS, ND_LL, n, e)
+                                            Sonst
+                                                go = 0
+                                            Ende
+                                        Ende
+                                    Ende
+                                    p_expect(PRS, TK_K, TK_LN, ERR, 37, ")")
+                                    gebe_zurueck n
+                                Sonst
+                                    n = nd_new(ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, nd_Var(), line)
+                                    ND_NM[n] = off
+                                    ND_NML[n] = ln
+                                    gebe_zurueck n
+                                Ende
+                            Sonst
+                                // 未知 token:报错并消费,防止死循环
+                                ERR[0] = line
+                                ERR[1] = 2
+                                PRS[0] = PRS[0] + 1
+                                n = nd_new(ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, nd_Num(), line)
+                                gebe_zurueck n
+                            Ende
+                        Ende
+                    Ende
+                Ende
+            Ende
+        Ende
+    Ende
+Ende
+
+Funktion p_postfix(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+    e = p_primary(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+    go = 1
+    Solange go == 1
+        Wenn TK_K[PRS[0]] == 38
+            line = TK_LN[PRS[0]]
+            PRS[0] = PRS[0] + 1
+            idx = p_expr(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+            p_expect(PRS, TK_K, TK_LN, ERR, 39, "]")
+            n = nd_new(ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, nd_Index(), line)
+            ND_A[n] = e
+            ND_B[n] = idx
+            e = n
+        Sonst
+            go = 0
+        Ende
+    Ende
+    gebe_zurueck e
+Ende
+
+Funktion p_unary(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+    Wenn TK_K[PRS[0]] == 26
+        line = TK_LN[PRS[0]]
+        PRS[0] = PRS[0] + 1
+        n = nd_new(ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, nd_Un(), line)
+        ND_NM[n] = 2
+        ND_A[n] = p_unary(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+        gebe_zurueck n
+    Sonst
+        Wenn TK_K[PRS[0]] == 16
+            line = TK_LN[PRS[0]]
+            PRS[0] = PRS[0] + 1
+            n = nd_new(ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, nd_Un(), line)
+            ND_NM[n] = 14
+            ND_A[n] = p_unary(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+            gebe_zurueck n
+        Sonst
+            gebe_zurueck p_postfix(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+        Ende
+    Ende
+Ende
+
+// 二目运算符通用:l op r
+Funktion p_bin(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR, l, op, r)
+    line = TK_LN[PRS[0]]
+    n = nd_new(ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, nd_Bin(), line)
+    ND_NM[n] = op
+    ND_A[n] = l
+    ND_B[n] = r
+    gebe_zurueck n
+Ende
+
+Funktion p_mul(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+    l = p_unary(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+    go = 1
+    Solange go == 1
+        k = TK_K[PRS[0]]
+        op = 0
+        Wenn k == 27 op = 3 Ende
+        Wenn k == 28 op = 4 Ende
+        Wenn k == 29 op = 5 Ende
+        Wenn op != 0
+            PRS[0] = PRS[0] + 1
+            r = p_unary(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+            l = p_bin(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR, l, op, r)
+        Sonst
+            go = 0
+        Ende
+    Ende
+    gebe_zurueck l
+Ende
+
+Funktion p_add(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+    l = p_mul(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+    go = 1
+    Solange go == 1
+        k = TK_K[PRS[0]]
+        op = 0
+        Wenn k == 25 op = 1 Ende
+        Wenn k == 26 op = 2 Ende
+        Wenn op != 0
+            PRS[0] = PRS[0] + 1
+            r = p_mul(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+            l = p_bin(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR, l, op, r)
+        Sonst
+            go = 0
+        Ende
+    Ende
+    gebe_zurueck l
+Ende
+
+Funktion p_cmp(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+    l = p_add(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+    k = TK_K[PRS[0]]
+    op = 0
+    Wenn k == 30 op = 6 Ende
+    Wenn k == 31 op = 7 Ende
+    Wenn k == 32 op = 8 Ende
+    Wenn k == 33 op = 9 Ende
+    Wenn k == 34 op = 10 Ende
+    Wenn k == 35 op = 11 Ende
+    Wenn op != 0
+        PRS[0] = PRS[0] + 1
+        r = p_add(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+        l = p_bin(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR, l, op, r)
+    Ende
+    gebe_zurueck l
+Ende
+
+Funktion p_and(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+    l = p_cmp(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+    go = 1
+    Solange go == 1
+        Wenn TK_K[PRS[0]] == 14
+            PRS[0] = PRS[0] + 1
+            r = p_cmp(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+            l = p_bin(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR, l, 12, r)
+        Sonst
+            go = 0
+        Ende
+    Ende
+    gebe_zurueck l
+Ende
+
+Funktion p_or(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+    l = p_and(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+    go = 1
+    Solange go == 1
+        Wenn TK_K[PRS[0]] == 15
+            PRS[0] = PRS[0] + 1
+            r = p_and(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+            l = p_bin(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR, l, 13, r)
+        Sonst
+            go = 0
+        Ende
+    Ende
+    gebe_zurueck l
+Ende
+
+Funktion p_expr(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+    gebe_zurueck p_or(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+Ende
+
+// ------------------------------------------------------------ 语句
+
+Funktion p_block(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+    line = TK_LN[PRS[0]]
+    n = nd_new(ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, nd_Block(), line)
+    go = 1
+    Solange go == 1
+        k = TK_K[PRS[0]]
+        Wenn k == 5 oder k == 0 oder k == 9
+            go = 0
+        Sonst
+            s = p_stmt(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+            nd_listpush(LIST, ND_LS, ND_LL, n, s)
+        Ende
+    Ende
+    gebe_zurueck n
+Ende
+
+Funktion p_stmt(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+    line = TK_LN[PRS[0]]
+    k = TK_K[PRS[0]]
+    // Wenn
+    Wenn k == 7
+        PRS[0] = PRS[0] + 1
+        cond = p_expr(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+        p_accept(PRS, TK_K, 8)
+        th = p_block(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+        el = 0
+        Wenn p_accept(PRS, TK_K, 9)
+            el = p_block(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+        Ende
+        p_expect(PRS, TK_K, TK_LN, ERR, 5, "Ende")
+        n = nd_new(ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, nd_If(), line)
+        ND_A[n] = cond
+        ND_B[n] = th
+        ND_C[n] = el
+        gebe_zurueck n
+    Sonst
+        // Solange
+        Wenn k == 6
+            PRS[0] = PRS[0] + 1
+            cond = p_expr(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+            body = p_block(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+            p_expect(PRS, TK_K, TK_LN, ERR, 5, "Ende")
+            n = nd_new(ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, nd_While(), line)
+            ND_A[n] = cond
+            ND_B[n] = body
+            gebe_zurueck n
+        Sonst
+            // Ausgeben
+            Wenn k == 10
+                PRS[0] = PRS[0] + 1
+                n = nd_new(ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, nd_Print(), line)
+                ND_A[n] = p_expr(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+                gebe_zurueck n
+            Sonst
+                // gebe_zurueck
+                Wenn k == 11
+                    PRS[0] = PRS[0] + 1
+                    n = nd_new(ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, nd_Return(), line)
+                    Wenn TK_K[PRS[0]] != 5 und TK_K[PRS[0]] != 0 und TK_K[PRS[0]] != 9
+                        ND_A[n] = p_expr(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+                    Ende
+                    gebe_zurueck n
+                Sonst
+                    // Parallel
+                    Wenn k == 22
+                        PRS[0] = PRS[0] + 1
+                        n = nd_new(ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, nd_Parallel(), line)
+                        go = 1
+                        Solange go == 1
+                            Wenn TK_K[PRS[0]] != 5 und TK_K[PRS[0]] != 0
+                                s = p_stmt(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+                                nd_listpush(LIST, ND_LS, ND_LL, n, s)
+                            Sonst
+                                go = 0
+                            Ende
+                        Ende
+                        p_expect(PRS, TK_K, TK_LN, ERR, 5, "Ende")
+                        gebe_zurueck n
+                    Sonst
+                        // 导入 linx/Lux-o/Lux-u/Lux-r/Lux-a
+                        Wenn k == 17 oder k == 18 oder k == 19 oder k == 20 oder k == 21
+                            PRS[0] = PRS[0] + 1
+                            n = nd_new(ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, nd_Linx(), line)
+                            Wenn TK_K[PRS[0]] == 2 oder TK_K[PRS[0]] == 3
+                                ND_SV[n] = TK_O[PRS[0]]
+                                ND_SVL[n] = TK_L[PRS[0]]
+                                Wenn k == 21
+                                    // lux-a:标记为全平台(用负的长度标记)
+                                    ND_SVL[n] = 0 - ND_SVL[n]
+                                Ende
+                                PRS[0] = PRS[0] + 1
+                            Sonst
+                                ERR[0] = line
+                                ERR[1] = 3
+                            Ende
+                            gebe_zurueck n
+                        Sonst
+                            // 数组元素赋值 a[i] = v
+                            Wenn k == 3 und TK_K[PRS[0] + 1] == 38
+                                off = TK_O[PRS[0]]
+                                ln = TK_L[PRS[0]]
+                                PRS[0] = PRS[0] + 1
+                                PRS[0] = PRS[0] + 1
+                                idx = p_expr(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+                                p_expect(PRS, TK_K, TK_LN, ERR, 39, "]")
+                                p_expect(PRS, TK_K, TK_LN, ERR, 24, "=")
+                                n = nd_new(ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, nd_AssignIdx(), line)
+                                v = nd_new(ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, nd_Var(), line)
+                                ND_NM[v] = off
+                                ND_NML[v] = ln
+                                ND_B[n] = v
+                                ND_C[n] = idx
+                                ND_A[n] = p_expr(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+                                gebe_zurueck n
+                            Sonst
+                                // 简单赋值 a = v
+                                Wenn k == 3 und TK_K[PRS[0] + 1] == 24
+                                    off = TK_O[PRS[0]]
+                                    ln = TK_L[PRS[0]]
+                                    PRS[0] = PRS[0] + 1
+                                    PRS[0] = PRS[0] + 1
+                                    n = nd_new(ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, nd_Assign(), line)
+                                    ND_NM[n] = off
+                                    ND_NML[n] = ln
+                                    ND_A[n] = p_expr(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+                                    gebe_zurueck n
+                                Sonst
+                                    gebe_zurueck p_expr(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+                                Ende
+                            Ende
+                        Ende
+                    Ende
+                Ende
+            Ende
+        Ende
+    Ende
+Ende
+
+// ------------------------------------------------------------ 程序
+
+Funktion p_program(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+    // 初始:程序节点
+    prog = nd_new(ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, nd_Program(), 1)
+    PRS[0] = 1
+    go = 1
+    Solange go == 1
+        k = TK_K[PRS[0]]
+        Wenn k == 0
+            go = 0
+        Sonst
+            // export "name"
+            Wenn k == 23
+                line = TK_LN[PRS[0]]
+                PRS[0] = PRS[0] + 1
+                n = nd_new(ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, nd_Export(), line)
+                Wenn TK_K[PRS[0]] == 2
+                    ND_SV[n] = TK_O[PRS[0]]
+                    ND_SVL[n] = TK_L[PRS[0]]
+                    PRS[0] = PRS[0] + 1
+                Sonst
+                    ERR[0] = line
+                    ERR[1] = 4
+                Ende
+                nd_listpush(LIST, ND_LS, ND_LL, prog, n)
+            Sonst
+                // Funktion name(a, b, c) ... Ende
+                Wenn k == 4
+                    line = TK_LN[PRS[0]]
+                    PRS[0] = PRS[0] + 1
+                    n = nd_new(ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, nd_Func(), line)
+                    Wenn TK_K[PRS[0]] == 3
+                        ND_NM[n] = TK_O[PRS[0]]
+                        ND_NML[n] = TK_L[PRS[0]]
+                        PRS[0] = PRS[0] + 1
+                    Sonst
+                        ERR[0] = line
+                        ERR[1] = 5
+                    Ende
+                    p_expect(PRS, TK_K, TK_LN, ERR, 36, "(")
+                    Wenn TK_K[PRS[0]] != 37
+                        Wenn TK_K[PRS[0]] != 3
+                            ERR[0] = TK_LN[PRS[0]]
+                            ERR[1] = 6
+                        Sonst
+                            // 参数存 (源内偏移, 长度) 成对压入节点列表
+                            nd_listpush(LIST, ND_LS, ND_LL, n, TK_O[PRS[0]])
+                            nd_listpush(LIST, ND_LS, ND_LL, n, TK_L[PRS[0]])
+                            PRS[0] = PRS[0] + 1
+                        Ende
+                        go2 = 1
+                        Solange go2 == 1
+                            Wenn TK_K[PRS[0]] == 42
+                                PRS[0] = PRS[0] + 1
+                                Wenn TK_K[PRS[0]] != 3
+                                    ERR[0] = TK_LN[PRS[0]]
+                                    ERR[1] = 6
+                                Sonst
+                                    nd_listpush(LIST, ND_LS, ND_LL, n, TK_O[PRS[0]])
+                                    nd_listpush(LIST, ND_LS, ND_LL, n, TK_L[PRS[0]])
+                                    PRS[0] = PRS[0] + 1
+                                Ende
+                            Sonst
+                                go2 = 0
+                            Ende
+                        Ende
+                    Ende
+                    p_expect(PRS, TK_K, TK_LN, ERR, 37, ")")
+                    b = p_block(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+                    ND_A[n] = b
+                    p_expect(PRS, TK_K, TK_LN, ERR, 5, "Ende")
+                    nd_listpush(LIST, ND_LS, ND_LL, prog, n)
+                Sonst
+                    s = p_stmt(PRS, TK_K, TK_I, TK_O, TK_L, TK_LN, ND_K, ND_L, ND_NM, ND_NML, ND_IV, ND_SV, ND_SVL, ND_A, ND_B, ND_C, ND_D, ND_LS, ND_LL, LIST, ERR)
+                    nd_listpush(LIST, ND_LS, ND_LL, prog, s)
+                Ende
+            Ende
+        Ende
+    Ende
+    // 把顶层语句挂到 program 节点,ND_A[prog] 表示"有顶层语句列表"
+    ND_A[prog] = 1
+    gebe_zurueck prog
+Ende
